@@ -22,6 +22,20 @@ cdef int32_t* _CURRENT_MEMORY = NULL
 cdef int32_t _CURRENT_GAS = 0
 
 
+def run_nested(callback, *args, **kwargs):
+    """Keep the child's gas visible through RETURN handling, then resume parent."""
+    global _CURRENT_MEMORY, _CURRENT_GAS
+    cdef int32_t* parent_memory = _CURRENT_MEMORY
+    cdef int32_t parent_gas = _CURRENT_GAS
+    _CURRENT_MEMORY = NULL
+    _CURRENT_GAS = 0
+    try:
+        return callback(*args, **kwargs)
+    finally:
+        _CURRENT_MEMORY = parent_memory
+        _CURRENT_GAS = parent_gas
+
+
 def gas_left() -> int:
     """Gas remaining at the last executed instruction (host-side only)."""
     return _CURRENT_GAS

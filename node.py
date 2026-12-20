@@ -204,6 +204,28 @@ class NodeController:
 
     # -- status ------------------------------------------------------------
 
+    def recent_transactions(self) -> list[dict]:
+        """Snapshot up to 100 entries per source, newest first."""
+        confirmed: list[tuple[int | None, chain.Transaction]] = []
+        with chain._lock:
+            pending = chain.mempool[-100:][::-1]
+            for block in reversed(chain.blockchain[-500:]):
+                remaining = 100 - len(confirmed)
+                confirmed.extend((block.height, tx)
+                                 for tx in reversed(block.transactions[-remaining:]))
+                if len(confirmed) == 100:
+                    break
+
+        # Hash outside the chain lock, including for large contract payloads.
+        entries: list[tuple[int | None, chain.Transaction]] = [(None, t) for t in pending]
+        return [
+            {"height": height, "hash": tx.hash().hex(), "sender": tx.sender.hex(),
+             "receiver": tx.receiver.hex(), "amount": tx.amount, "kind": tx.kind,
+             "nonce": tx.nonce, "fee": chain.tx_fee(tx),
+             "status": None if height is None else tx.status}
+            for height, tx in entries + confirmed
+        ]
+
     def stats(self) -> dict:
         with chain._lock:
             tip = chain.blockchain[-1] if chain.blockchain else None

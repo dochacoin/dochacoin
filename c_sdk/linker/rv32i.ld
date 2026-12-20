@@ -17,15 +17,18 @@ SECTIONS
     .text : {
         *(.text.startup)     /* crt0.S: _start */
         *(.text .text.*)
-        *(.rodata .rodata.*)
+        *(.dvm_init)
     } > ram
 
-    .data : {
-        *(.data .data.*)
-    } > ram AT > ram
+    /* Fixed VMA keeps data addresses stable across both link passes. */
+    .data 0x100000 : {
+        __data_start = .;
+        *(.rodata .rodata.* .srodata .srodata.*)
+        *(.data .data.* .sdata .sdata.*)
+    } > ram
 
     .bss : {
-        *(.bss .bss.*)
+        *(.bss .bss.* .sbss .sbss.*)
         *(COMMON)
     } > ram
 

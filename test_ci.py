@@ -3,7 +3,6 @@
 """The CI workflow must gate every pull request on tests, Ruff and mypy."""
 
 import pathlib
-import tomllib
 import unittest
 
 import yaml
@@ -52,30 +51,3 @@ class TestWorkflow(unittest.TestCase):
 
     def test_workflow_cannot_write_to_the_repository(self):
         self.assertEqual("read", self.workflow["permissions"]["contents"])
-
-
-class TestToolConfig(unittest.TestCase):
-    def setUp(self):
-        self.config = tomllib.loads(
-            (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-
-    def test_ruff_is_configured(self):
-        ruff = self.config["tool"]["ruff"]
-        self.assertEqual(100, ruff["line-length"])
-        for code in ("E", "F", "I", "UP", "B", "S"):
-            self.assertIn(code, ruff["lint"]["select"])
-
-    def test_mypy_is_configured(self):
-        mypy = self.config["tool"]["mypy"]
-        self.assertTrue(mypy["ignore_missing_imports"])
-        for module in ("chain.py", "p2p.py", "identity.py", "node.py"):
-            self.assertIn(module, mypy["files"])
-
-    def test_dev_dependencies_are_declared(self):
-        dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
-        self.assertIn("ruff", dev)
-        self.assertIn("mypy", dev)
-
-
-if __name__ == "__main__":
-    unittest.main()

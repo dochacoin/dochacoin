@@ -12,6 +12,17 @@ import node
 
 
 class TestController(unittest.TestCase):
+    def test_recent_transactions(self):
+        controller = node.NodeController(tempfile.mkdtemp(), port=0, bootstrap_addrs=[])
+        tx = chain.Transaction(b"a" * 20, b"b" * 20, 10, gas=5, gas_price=2)
+        chain.mempool.append(tx)
+        pending = controller.recent_transactions()[0]
+        self.assertIsNone(pending["status"])
+        self.assertEqual(pending["fee"], 10)
+        chain.mempool.clear()
+        chain.blockchain.append(chain.Block(height=3, transactions=[tx]))
+        self.assertEqual(controller.recent_transactions(), [dict(pending, height=3, status=0)])
+
     def setUp(self):
         db.close()
         db.DB_PATH = tempfile.mkdtemp(prefix="dochacoin-node-")

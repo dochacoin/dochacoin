@@ -29,7 +29,6 @@ int main(void) {
     }
 
     // Store 256-bit value back
-    memcpy((void*)storage_buffer, &counter_value, sizeof(u256));
     sstore256(&COUNTER_KEY, &counter_value, (vaddr_t)storage_buffer);
 
     // Return low 32 bits

@@ -11,6 +11,7 @@ SYSCALLS = {
     "SYS_SSTORE": smartcontract.SYS_SSTORE,
     "SYS_CALLER": smartcontract.SYS_CALLER,
     "SYS_ADDRESS": smartcontract.SYS_ADDRESS,
+    "SYS_CALL": smartcontract.SYS_CALL,
     "SYS_REVERT": smartcontract.SYS_REVERT,
     "SYS_CALLDATALENGTH": smartcontract.SYS_CALLDATALENGTH,
     "SYS_CALLDATAREAD": smartcontract.SYS_CALLDATAREAD,
@@ -20,7 +21,8 @@ SYSCALLS = {
     "SYS_LOG": smartcontract.SYS_LOG,
 }
 
-header = """/* AUTO-GENERATED from smartcontract.py - DO NOT EDIT */
+header = """/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* AUTO-GENERATED from smartcontract.py - DO NOT EDIT */
 
 #ifndef SYSCALL_NUMBERS_H
 #define SYSCALL_NUMBERS_H

@@ -3,7 +3,16 @@ import asyncio
 import logging
 import unittest
 
-from textual.widgets import Button, Checkbox, RichLog, Static, TabbedContent, TabPane
+from textual.widgets import (
+    Button,
+    Checkbox,
+    DataTable,
+    Input,
+    RichLog,
+    Static,
+    TabbedContent,
+    TabPane,
+)
 
 import tui
 
@@ -59,6 +68,39 @@ async def show_logs(app, pilot) -> None:
 
 
 class TestTui(unittest.TestCase):
+    def test_scanner(self):
+        class Controller(FakeController):
+            def __init__(self):
+                super().__init__()
+                self.rows = [{"hash": "ab" * 32, "sender": "cd" * 20, "receiver": "ef" * 20,
+                              "amount": 12, "kind": 0, "height": None, "nonce": 4,
+                              "status": None, "fee": 2}]
+
+            def recent_transactions(self):
+                return self.rows.copy()
+
+        async def go():
+            controller = Controller()
+            app = tui.DochacoinApp(controller)
+            async with app.run_test() as pilot:
+                await pilot.press("s")
+                await app.workers.wait_for_complete()
+                table = app.query_one("#scan-table", DataTable)
+                self.assertEqual(table.get_row_at(0)[1], "Ожидает")
+                tx = controller.rows[0]
+                controller.rows[:] = [dict(tx, hash="11" * 32), dict(tx, height=7, status=0)]
+                app.refresh_scanner()
+                await app.workers.wait_for_complete()
+                self.assertEqual(table.cursor_row, 1)
+                self.assertEqual(table.get_row_at(1)[:2], ["7", "Успех"])
+                search = app.query_one("#scan-search", Input)
+                for value, count in (("0xAB", 1), ("EF", 2), ("99", 0)):
+                    search.value = value
+                    await pilot.pause()
+                    self.assertEqual(table.row_count, count)
+
+        run(go())
+
     def test_header_shows_height(self):
         async def go():
             app = tui.DochacoinApp(FakeController())

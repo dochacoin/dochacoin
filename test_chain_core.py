@@ -7,6 +7,7 @@ Run:  python -m unittest test_main -v
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ["DOCHACOIN_DB_PATH"] = tempfile.mkdtemp(prefix="dochacoin-test-")
 
@@ -653,6 +654,45 @@ class TestReorg(unittest.TestCase):
         )
         chain.mine_block(block)
         return block
+
+    def test_long_walk_uses_height_index(self):
+        blocks = [chain.Block(height=i, previous_hash=i.to_bytes(32, "big")
+                              if i else chain.ZERO_HASH) for i in range(1501)]
+        with patch.object(chain, "blockchain", blocks), patch.object(
+            chain.Block, "hash", lambda b: (b.height + 1).to_bytes(32, "big")
+        ):
+            self.assertIsNone(chain._walk_back(blocks[-1], chain.ZERO_HASH, 1499))
+            self.assertEqual(chain._walk_back(blocks[-1], chain.ZERO_HASH, 1500),
+                             blocks[1:])
+
+    def test_replay_rejects_wrong_execution_result_before_commit(self):
+        genesis = chain.blockchain[0]
+        block = self._block(genesis, 0)
+        tx = chain.Transaction(self.w.address, b"x" * 20, 0, kind=2, gas=1,
+                               pubkey=self.w.public_key).signed(self.w)
+        block.transactions = [tx]
+        chain.mine_block(block)
+        applied = chain._execute_block(block)
+        self.assertIsNotNone(applied)
+        self.assertEqual(applied[3][0][0], 1)
+        self.assertFalse(chain._adopt_branch([genesis, block]))
+        self.assertEqual(chain.blockchain, [genesis])
+        self.assertEqual(db.get_tip_hash(), genesis.hash())
+        self.assertEqual(db.read_nonce(self.w.address), 0)
+
+    def test_reorg_restores_pending_nonce_order(self):
+        genesis = chain.blockchain[0]
+        first = self._block(genesis, 0, code=b"a")
+        self.assertTrue(chain.add_block(first))
+        pending = self._block(first, 1, code=b"b").transactions[0]
+        self.assertTrue(chain.add_transaction(pending))
+        fork = self._block(genesis, 2)
+        self.assertFalse(chain.add_block(fork))
+        with self.assertLogs(chain.log, level="WARNING") as logs:
+            self.assertTrue(chain.add_block(self._block(fork, 3)))
+        self.assertIn("dropped 1 blocks", logs.output[-1])
+        self.assertEqual(chain.mempool, [first.transactions[0], pending])
+        self.assertEqual(chain.next_nonce(self.w.address), 2)
 
     def test_block_weight_is_inverse_target(self):
         top = chain.INITIAL_TARGET

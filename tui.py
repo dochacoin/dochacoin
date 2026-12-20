@@ -10,9 +10,11 @@ instead of taking the interface down.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import ClassVar
 
+from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
@@ -81,6 +83,9 @@ class DochacoinApp(App):
     }
     #overview-tables { height: 1fr; }
     .table { width: 1fr; height: 1fr; margin: 0 1; }
+    #scan-table { height: 1fr; }
+    #scan-details { height: auto; padding: 0 1; background: $boost; }
+    #scan-count { color: $text-muted; padding: 0 1; }
     #log-filters { height: 3; padding: 0 1; }
     #log-filters Checkbox { width: auto; margin: 0 1 0 0; }
     #logs-view { height: 1fr; border: round $primary; }
@@ -96,6 +101,7 @@ class DochacoinApp(App):
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
         ("m", "toggle_mining", "Майнинг"),
         ("t", "show_wallet", "Кошелёк"),
+        ("s", "show_scanner", "Сканер"),
         ("d", "show_contracts", "Контракты"),
         ("l", "show_logs", "Логи"),
         ("q", "quit", "Выход"),
@@ -104,6 +110,9 @@ class DochacoinApp(App):
     def __init__(self, controller, log_store: LogStore | None = None):
         super().__init__()
         self.controller = controller
+        self._transactions: list[dict] | None = None
+        self._visible_txs: list[dict] = []
+        self._scanning = False
         # ``main.py`` builds the store before the node starts so that boot
         # records survive; a bare app (tests) makes its own.
         self.log_store = log_store if log_store is not None else LogStore()
@@ -145,6 +154,11 @@ class DochacoinApp(App):
                     yield Input(placeholder="100000", id="call-gas")
                 with Horizontal(classes="field-row"):
                     yield Button("Вызвать", id="call", variant="primary")
+            with TabPane("Сканер", id="tab-scanner"):
+                yield Input(placeholder="Поиск по хешу или адресу", id="scan-search")
+                yield Static("Загрузка…", id="scan-count")
+                yield DataTable(id="scan-table", cursor_type="row", zebra_stripes=True)
+                yield Static("", id="scan-details", markup=False)
             with TabPane("Логи", id="tab-logs"):
                 with Horizontal(id="log-filters"):
                     for level in LOG_LEVELS:
@@ -160,6 +174,7 @@ class DochacoinApp(App):
         logs.attach_store(self.log_store)
         for table_id, columns in (
             ("peers-table", ("Пир",)),
+            ("scan-table", ("Блок", "Статус", "Тип", "Сумма", "От", "Кому", "Хеш")),
             ("blocks-table", ("Выс.", "Хеш", "TX", "Майнер")),
             ("mempool-table", ("Хеш", "От", "Кому", "Сумма")),
         ):
@@ -168,6 +183,7 @@ class DochacoinApp(App):
         self.refresh_stats()
         self.refresh_logs()
         self.set_interval(0.5, self.refresh_stats)
+        self.set_interval(2, self.refresh_scanner)
         self.set_interval(0.25, self.refresh_logs)
 
     def on_unmount(self) -> None:
@@ -177,6 +193,69 @@ class DochacoinApp(App):
 
     def log_error(self, exc: BaseException) -> None:
         self.log_store.add("ERROR", f"{type(exc).__name__}: {exc}")
+
+    def action_show_scanner(self) -> None:
+        self.query_one(TabbedContent).active = "tab-scanner"
+        self.query_one("#scan-table", DataTable).focus()
+
+    @on(TabbedContent.TabActivated)
+    def refresh_scanner(self) -> None:
+        if self.query_one(TabbedContent).active == "tab-scanner" and not self._scanning:
+            self._scanning = True
+            self.run_worker(self._read_transactions())
+
+    async def _read_transactions(self) -> None:
+        try:
+            rows = await asyncio.to_thread(self.controller.recent_transactions)
+            if rows != self._transactions:
+                self._transactions = rows
+                self._render_transactions()
+        except Exception as exc:
+            self.log_error(exc)
+            self._transactions = None
+            self._render_transactions()
+            self.query_one("#scan-count", Static).update("Ошибка чтения. Повтор через 2 секунды")
+        finally:
+            self._scanning = False
+
+    @on(Input.Changed, "#scan-search")
+    def _render_transactions(self) -> None:
+        query = self.query_one("#scan-search", Input).value.strip().lower().removeprefix("0x")
+        table = self.query_one("#scan-table", DataTable)
+        old = table.cursor_row
+        selected = self._visible_txs[old]["hash"] if old < len(self._visible_txs) else None
+        rows = self._transactions or []
+        self._visible_txs = [
+            tx for tx in rows if any(query in tx[k] for k in ("hash", "sender", "receiver"))
+        ]
+        table.clear()
+        cursor = 0
+        for i, tx in enumerate(self._visible_txs):
+            if tx["hash"] == selected:
+                cursor = i
+            status = {None: "Ожидает", 0: "Успех", 1: "Ошибка"}[tx["status"]]
+            kind = ("Перевод", "Деплой", "Вызов")[tx["kind"]]
+            table.add_row("—" if tx["height"] is None else str(tx["height"]),
+                          status, kind, str(tx["amount"]), shorten(tx["sender"], 8),
+                          shorten(tx["receiver"], 8), shorten(tx["hash"], 10))
+        table.move_cursor(row=cursor, animate=False)
+        self.query_one("#scan-count", Static).update(
+            f"Показано {table.row_count} из {len(rows)} · до 100 из мемпула "
+            "и 100 из последних 500 блоков"
+        )
+        self._show_transaction()
+
+    @on(DataTable.RowHighlighted, "#scan-table")
+    def _show_transaction(self) -> None:
+        row = self.query_one("#scan-table", DataTable).cursor_row
+        details = "Нет совпадений" if self._transactions else "Транзакций пока нет"
+        if row < len(self._visible_txs):
+            tx = self._visible_txs[row]
+            details = (f"Хеш   {tx['hash']}\n"
+                       f"Отправитель {tx['sender']}\n"
+                       f"Получатель  {tx['receiver']}\n"
+                       f"Сумма {tx['amount']}   Комиссия {tx['fee']}   Nonce {tx['nonce']}")
+        self.query_one("#scan-details", Static).update(details)
 
     # -- log page ----------------------------------------------------------
 

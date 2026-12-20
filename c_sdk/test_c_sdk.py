@@ -7,8 +7,12 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from unittest.mock import patch
+
 import db
+import identity
 import smartcontract as sc
+from c_sdk import build
 from c_sdk.build import compile_contract
 
 SDK_ROOT = Path(__file__).parent
@@ -81,6 +85,7 @@ class TestCContract(unittest.TestCase):
             "SYS_SSTORE": 2,
             "SYS_CALLER": 3,
             "SYS_ADDRESS": 4,
+            "SYS_CALL": 5,
             "SYS_REVERT": 6,
             "SYS_CALLDATALENGTH": 7,
             "SYS_CALLDATAREAD": 8,
@@ -104,80 +109,110 @@ class TestCContract(unittest.TestCase):
         assert list(sig.parameters.keys()) == ["src_path", "out_path"]
         assert sig.return_annotation is bool
 
-    def _compile_and_run(self, example_name: str, calldata: bytes = b"", gas: int = 200_000):
-        # Reset DB for each run
-        db.close()
-        db.DB_PATH = tempfile.mkdtemp(prefix="c-sdk-test-")
+    def compile(self, source):
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT.parent) as folder:
+            binary = Path(folder) / "contract.bin"
+            self.assertTrue(compile_contract(source, binary))
+            self.code = binary.read_bytes()
+        self.address = sc.contract_address(self.code)
+        self.state = {}
 
-        src = EXAMPLES_DIR / example_name / "main.c"
-        # Use project temp directory to avoid permission issues
-        temp_dir = Path("tmp_build")
-        temp_dir.mkdir(exist_ok=True)
-        bin_path = temp_dir / f"{example_name}.bin"
+    def call(self, data=b"", caller=bytes(range(20)), *, success=True):
+        result = sc.execute_contract(self.code, self.address, caller, data, 500_000,
+                                     reader=lambda key: self.state.get(key, 0))
+        self.assertEqual(result.success, success, result)
+        if not success:
+            self.assertEqual(result.writes, {})
+            return None
+        self.state.update(result.writes)
+        self.assertEqual(len(result.return_data), 8)
+        self.events = result.events
+        return int.from_bytes(result.return_data, "big")
 
-        # Compile
-        self.assertTrue(compile_contract(src, bin_path), f"Failed to compile {example_name}")
-        code = bin_path.read_bytes()
-
-        # Deploy
-        address = sc.contract_address(code)
-        sc.db.write_code(address, code)
-
-        # Call - use call_contract which persists writes
-        result = sc.call_contract(address, b"\x00" * 20, calldata, gas)
-        return result
+    def test_forward(self):
+        self.compile(EXAMPLES_DIR / "forward/main.c")
+        target = bytes(range(20))
+        child = sc.assemble(
+            sc.addi(10, 0, sc.SYS_CALLER), sc.ecall(),
+            sc.addi(11, 10, 0), sc.addi(10, 0, sc.SYS_RETURN), sc.ecall(),
+        )
+        with patch.object(db, "read_code", return_value=child) as lookup:
+            self.assertEqual(self.call(target), int.from_bytes(self.address[-4:], "big"))
+            lookup.assert_called_once_with(target)
+            lookup.return_value = sc.assemble(sc.addi(10, 0, sc.SYS_CALLDATALENGTH), sc.ecall())
+            self.assertEqual(self.call(target + b"abc"), 3)
+            lookup.return_value = None
+            self.call(target, success=False)
 
     def test_counter_contract(self):
-        """Counter example compiles and executes successfully."""
-        # Call the counter - it should execute successfully
-        r1 = self._compile_and_run("counter")
-        self.assertTrue(r1.success)
-        # The counter returns a value (should be non-zero)
-        self.assertIsNotNone(r1.return_data)
-        self.assertEqual(len(r1.return_data), 8)
+        self.compile(EXAMPLES_DIR / "counter/main.c")
+        self.assertEqual([self.call() for _ in range(3)], [1, 2, 3])
+        slot = sc.storage_key(self.address, 0)
+        self.state[slot] = (1 << 224) - 1
+        self.assertEqual(self.call(), 0)
+        self.assertEqual(self.state[slot], 1 << 224)
+
+    def test_counter_persistence(self):
+        self.compile(EXAMPLES_DIR / "counter/main.c")
+        with tempfile.TemporaryDirectory() as folder, patch.object(db, "DB_PATH", folder), \
+                patch.object(db, "_db", None):
+            try:
+                sc.deploy_contract(self.code, bytes(20))
+                for expected in (1, 2):
+                    result = sc.call_contract(self.address, bytes(20), gas=200_000)
+                    self.assertTrue(result.success)
+                    db.close()
+                    self.assertEqual(db.read_storage(self.address, 0), expected)
+            finally:
+                db.close()
 
     def test_token_contract(self):
-        """Token example compiles and deploys successfully."""
-        r = self._compile_and_run("token")
-        self.assertTrue(r.success)
+        self.compile(EXAMPLES_DIR / "token/main.c")
+        owner, other = bytes(range(20)), bytes(range(20, 40))
+        self.assertEqual(self.call(), 1)
+        self.call(caller=other, success=False)
+        self.assertEqual(self.call(b"\x00"), 1_000_000)
+        amount = (20).to_bytes(4, "little")
+        self.assertEqual(self.call(b"\x02" + owner + amount), 1)
+        self.assertEqual(self.call(b"\x01" + owner), 1_000_000)
+        self.assertEqual(self.call(b"\x03" + other + amount), 1)
+        self.assertEqual(self.call(b"\x05" + owner + other + amount, other), 1)
+        self.assertEqual(self.call(b"\x01" + other), 20)
+        self.assertEqual(self.call(b"\x01" + owner), 999_980)
+        self.assertEqual(self.call(b"\x04" + owner + other), 0)
+        large = (21).to_bytes(4, "little")
+        self.assertEqual(self.call(b"\x03" + owner + large, other), 1)
+        self.assertEqual(self.call(b"\x05" + other + owner + large), 0)
+        self.assertEqual(self.call(b"\x04" + other + owner), 21)
+        self.call(b"\x02", success=False)
 
     def test_multisig_contract(self):
-        """Multisig example compiles and executes successfully."""
-        r = self._compile_and_run("multisig")
-        self.assertTrue(r.success)
+        self.compile(EXAMPLES_DIR / "multisig/main.c")
+        a, b = identity.Wallet.generate(), identity.Wallet.generate()
+        self.assertEqual(self.call(b"\x00\x02\x02" + a.address + b.address), 1)
+        self.assertEqual(self.call(b"\x06"), 2)
+        digest = bytes(range(32))
+        message = self.address + bytes(4) + digest
+        signatures = b"".join(w.public_key + w.sign(message) for w in (a, b))
+        approval = b"\x08" + digest + signatures
+        self.call(b"\x01" + digest + signatures, success=False)
+        self.assertEqual(self.call(approval), 1)
+        self.assertEqual(self.call(b"\x07"), 1)
+        self.call(approval, success=False)
 
     def test_256bit_storage(self):
-        """Test 256-bit storage read/write operations."""
-        # This test verifies that sload256/sstore256 work correctly with full 256-bit values
-        db.close()
-        db.DB_PATH = tempfile.mkdtemp(prefix="c-sdk-test-256-")
-
-        src = EXAMPLES_DIR / "counter" / "main.c"
-        temp_dir = Path("tmp_build")
-        temp_dir.mkdir(exist_ok=True)
-        bin_path = temp_dir / "counter_256.bin"
-
-        self.assertTrue(compile_contract(src, bin_path), "Failed to compile counter")
-        code = bin_path.read_bytes()
-
-        address = sc.contract_address(code)
-        sc.db.write_code(address, code)
-
-        # First call - counter goes from 0 to 1
-        r1 = sc.call_contract(address, b"\x00" * 20, b"", 200_000)
-        self.assertTrue(r1.success)
-        # Return data should be 1 (low 32 bits)
-        self.assertEqual(int.from_bytes(r1.return_data, "big"), 1)
-
-        # Second call - counter goes from 1 to 2
-        r2 = sc.call_contract(address, b"\x00" * 20, b"", 200_000)
-        self.assertTrue(r2.success)
-        self.assertEqual(int.from_bytes(r2.return_data, "big"), 2)
-
-        # Third call - counter goes from 2 to 3
-        r3 = sc.call_contract(address, b"\x00" * 20, b"", 200_000)
-        self.assertTrue(r3.success)
-        self.assertEqual(int.from_bytes(r3.return_data, "big"), 3)
+        for level in ("-O0", "-O2", "-Os"):
+            with self.subTest(level=level), patch.object(
+                build, "CFLAGS", [level if flag == "-O2" else flag for flag in build.CFLAGS]
+            ):
+                self.compile(SDK_ROOT / "test_abi.c")
+                self.assertEqual(self.call(), 0xdeadbeef)
+                self.assertEqual(self.events, [([bytes(range(32)), bytes(range(32, 64))], b"ok")])
+                self.assertEqual(self.state[sc.storage_key(self.address, 42)], 0xdeadbeef)
+                key = int.from_bytes(bytes(range(32)), "little")
+                value = int.from_bytes(bytes(range(32, 64)), "little")
+                self.assertEqual(self.state[sc.storage_key(self.address, key)], value)
+                self.call(b"x", success=False)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ["DOCHACOIN_DB_PATH"] = tempfile.mkdtemp(prefix="dochacoin-sig-")
 
@@ -410,6 +411,61 @@ class TestMempoolFeePrioritization(unittest.TestCase):
             gas_price=gas_price,
             nonce=nonce if nonce is not None else chain.next_nonce(sender_wallet.address),
             pubkey=sender_wallet.public_key).signed(sender_wallet)
+
+    def test_fee_order_respects_nonce_and_caches_reads(self):
+        first = self._make_tx(1)
+        self.assertTrue(chain.add_transaction(first))
+        second = self._make_tx(100)
+        self.assertTrue(chain.add_transaction(second))
+        with (patch.object(db, "read_raw", wraps=db.read_raw) as read,
+              patch.object(db, "read_nonce", wraps=db.read_nonce) as nonce):
+            self.assertEqual(chain._select_mempool_txs(), ([first, second], []))
+            self.assertEqual(read.call_count, 2)
+            nonce.assert_called_once_with(first.sender)
+
+    def test_eviction_only_removes_independent_tail(self):
+        other = wallet()
+        db.write_balance(other.address, 10 ** 9)
+        with patch.object(chain, "MEMPOOL_MAX_TXS", 2):
+            first = self._make_tx(1)
+            self.assertTrue(chain.add_transaction(first))
+            self.assertTrue(chain.add_transaction(self._make_tx(5)))
+            self.assertFalse(chain.add_transaction(self._make_tx(100)))
+            self.assertFalse(chain.add_transaction(self._make_tx_from(other, 3)))
+            replacement = self._make_tx_from(other, 10)
+            self.assertTrue(chain.add_transaction(replacement))
+            self.assertEqual(chain.mempool, [first, replacement])
+            self.assertEqual(chain.next_nonce(first.sender), first.nonce + 1)
+
+    def test_size_limit_includes_full_header(self):
+        tx = self._make_tx(1)
+        self.assertTrue(chain.add_transaction(tx))
+        size = len(chain.Block(transactions=[tx]).serialize())
+        with patch.object(chain, "MAX_BLOCK_SIZE", size - 1):
+            self.assertEqual(chain._select_mempool_txs(), ([], []))
+        with patch.object(chain, "MAX_BLOCK_SIZE", size):
+            self.assertEqual(chain._select_mempool_txs(), ([tx], []))
+
+    def test_peer_confirmation_removes_conflicting_pending_nonce(self):
+        pending = self._make_tx(1)
+        confirmed = self._make_tx(2)
+        self.assertTrue(chain.add_transaction(pending))
+        parent = chain.blockchain[-1]
+        block = chain.Block(
+            transactions=[confirmed.with_result(0, confirmed.gas, b"")],
+            height=parent.height + 1, previous_hash=parent.hash(),
+            timestamp=parent.timestamp + 1, target=parent.target,
+            cumulative_weight=parent.cumulative_weight + chain.block_weight(parent.target),
+        )
+        self.assertTrue(chain.add_block(chain.mine_block(block)))
+        self.assertEqual(chain.mempool, [])
+        self.assertEqual(chain.next_nonce(pending.sender), pending.nonce + 1)
+
+    def test_next_nonce_returns_first_gap(self):
+        chain.mempool.append(self._make_tx(1, nonce=1))
+        self.assertEqual(chain.next_nonce(self.genesis_wallet.address), 0)
+        self.assertTrue(chain.add_transaction(self._make_tx(1)))
+        self.assertEqual(chain.next_nonce(self.genesis_wallet.address), 2)
 
     def test_mempool_prioritizes_higher_gas_price(self):
         """Higher gas_price transactions should be selected for blocks first.

@@ -7,7 +7,7 @@
 // Storage keys
 static const u256 TOTAL_SUPPLY_KEY = {{0x0001, 0, 0, 0, 0, 0, 0, 0}};
 static const u256 BALANCES_PREFIX  = {{0x0100, 0, 0, 0, 0, 0, 0, 0}};
-static const u256 ALLOWANCES_PREFIX = {{0x0200, 0, 0, 0, 0, 0, 0, 0}};
+static uint8_t input[45];
 
 // ERC20 methods
 #define METHOD_TOTAL_SUPPLY   0
@@ -38,15 +38,9 @@ static void make_balance_key(const address_t *addr, u256 *out) {
 }
 
 static void make_allowance_key(const address_t *owner, const address_t *spender, u256 *out) {
-    memcpy(out, &ALLOWANCES_PREFIX, sizeof(u256));
-    uint32_t tmp;
-    memcpy(&tmp, &owner->bytes[0], 4);   out->w[1] = tmp;
-    memcpy(&tmp, &owner->bytes[4], 4);   out->w[2] = tmp;
-    memcpy(&tmp, &owner->bytes[8], 4);   out->w[3] = tmp;
-    memcpy(&tmp, &owner->bytes[12], 4);  out->w[4] = tmp;
-    memcpy(&tmp, &owner->bytes[16], 4);  out->w[5] = tmp;
-    memcpy(&tmp, &spender->bytes[0], 4); out->w[6] = tmp;
-    memcpy(&tmp, &spender->bytes[4], 4); out->w[7] = tmp;
+    address_t pair[2] = {*owner, *spender};
+    blake3((vaddr_t)pair, sizeof(pair), (vaddr_t)out);
+    out->w[0] = 0x0200;
 }
 
 // Read 256-bit value from storage into u256
@@ -59,13 +53,6 @@ static void storage_read(const u256 *key, u256 *out) {
 static void storage_write(const u256 *key, const u256 *value) {
     memcpy((void*)storage_buffer, value, sizeof(u256));
     sstore256(key, value, (vaddr_t)storage_buffer);
-}
-
-// Check if caller == address (20 bytes at VM address)
-static int is_caller(const address_t *addr) {
-    address_t caller_addr;
-    caller((vaddr_t)&caller_addr);
-    return memcmp(caller_addr.bytes, addr->bytes, 20) == 0;
 }
 
 // Transfer tokens from -> to
@@ -84,6 +71,7 @@ static int do_transfer(const address_t *from, const address_t *to, uint32_t amou
         return 0;
     }
 
+    if (memcmp(from, to, sizeof(*from)) == 0) return 1;
     from_bal.w[0] -= amount;
     to_bal.w[0] += amount;
 
@@ -119,8 +107,7 @@ static void do_total_supply(void) {
 static void do_balance_of(void) {
     // calldata: [method:1][address:20]
     address_t addr;
-    calldatacopy(0x1000, 1, 20);
-    memcpy(&addr, (void*)0x1000, 20);
+    memcpy(&addr, input + 1, 20);
 
     u256 bal_key, bal;
     make_balance_key(&addr, &bal_key);
@@ -131,10 +118,9 @@ static void do_balance_of(void) {
 static void do_transfer_cmd(void) {
     // calldata: [method:1][to:20][amount:4]
     address_t to;
-    calldatacopy(0x1000, 1, 20);
-    memcpy(&to, (void*)0x1000, 20);
-    calldatacopy(0x1020, 21, 4);
-    uint32_t amount = *(uint32_t*)0x1020;
+    memcpy(&to, input + 1, 20);
+    uint32_t amount;
+    memcpy(&amount, input + 21, sizeof(amount));
 
     address_t from;
     caller((vaddr_t)&from);
@@ -146,15 +132,14 @@ static void do_transfer_cmd(void) {
 static void do_approve(void) {
     // calldata: [method:1][spender:20][amount:4]
     address_t spender;
-    calldatacopy(0x1000, 1, 20);
-    memcpy(&spender, (void*)0x1000, 20);
-    calldatacopy(0x1020, 21, 4);
-    uint32_t amount = *(uint32_t*)0x1020;
+    memcpy(&spender, input + 1, 20);
+    uint32_t amount;
+    memcpy(&amount, input + 21, sizeof(amount));
 
     address_t owner;
     caller((vaddr_t)&owner);
 
-    u256 allowance_key, allowance_val;
+    u256 allowance_key, allowance_val = {{0}};
     make_allowance_key(&owner, &spender, &allowance_key);
     allowance_val.w[0] = amount;
     storage_write(&allowance_key, &allowance_val);
@@ -165,12 +150,10 @@ static void do_approve(void) {
 static void do_allowance(void) {
     // calldata: [method:1][owner:20][spender:20]
     address_t owner, spender;
-    calldatacopy(0x1000, 1, 20);
-    memcpy(&owner, (void*)0x1000, 20);
-    calldatacopy(0x1020, 21, 20);
-    memcpy(&spender, (void*)0x1020, 20);
+    memcpy(&owner, input + 1, 20);
+    memcpy(&spender, input + 21, 20);
 
-    u256 allowance_key, allowance_val;
+    u256 allowance_key, allowance_val = {{0}};
     make_allowance_key(&owner, &spender, &allowance_key);
     storage_read(&allowance_key, &allowance_val);
     return_(allowance_val.w[0]);
@@ -179,18 +162,16 @@ static void do_allowance(void) {
 static void do_transfer_from(void) {
     // calldata: [method:1][from:20][to:20][amount:4]
     address_t from, to;
-    calldatacopy(0x1000, 1, 20);
-    memcpy(&from, (void*)0x1000, 20);
-    calldatacopy(0x1020, 21, 20);
-    memcpy(&to, (void*)0x1020, 20);
-    calldatacopy(0x1040, 41, 4);
-    uint32_t amount = *(uint32_t*)0x1040;
+    memcpy(&from, input + 1, 20);
+    memcpy(&to, input + 21, 20);
+    uint32_t amount;
+    memcpy(&amount, input + 41, sizeof(amount));
 
     address_t spender;
     caller((vaddr_t)&spender);
 
     // Check allowance
-    u256 allowance_key, allowance_val;
+    u256 allowance_key, allowance_val = {{0}};
     make_allowance_key(&from, &spender, &allowance_key);
     storage_read(&allowance_key, &allowance_val);
 
@@ -198,27 +179,26 @@ static void do_transfer_from(void) {
         return_(0);
     }
 
-    // Decrease allowance
+    if (!do_transfer(&from, &to, amount)) return_(0);
     allowance_val.w[0] -= amount;
     storage_write(&allowance_key, &allowance_val);
-
-    // Transfer
-    int ok = do_transfer(&from, &to, amount);
-    return_(ok);
+    return_(1);
 }
 
 int main(void) {
     uint32_t len = calldatalen();
-
-    if (len < 1) {
-        // Deploy: initialize contract
+    u256 supply;
+    storage_read(&TOTAL_SUPPLY_KEY, &supply);
+    if (!len) {
+        if (supply.w[0]) revert();
         deploy_contract();
         return_(1);
     }
-
-    // Read method byte
-    calldatacopy(0x1000, 0, 1);
-    uint8_t method = *(uint8_t*)0x1000;
+    static const uint8_t sizes[] = {1, 21, 25, 25, 41, 45};
+    if (!supply.w[0] || len > sizeof(input)) revert();
+    calldatacopy((vaddr_t)input, 0, len);
+    uint8_t method = input[0];
+    if (method >= sizeof(sizes) || sizes[method] != len) revert();
 
     switch (method) {
         case METHOD_TOTAL_SUPPLY:

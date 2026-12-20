@@ -70,8 +70,10 @@ typedef uint32_t vaddr_t;
 
 ```c
 // Storage
-uint32_t sload(uint32_t key, vaddr_t out_buffer);
-uint32_t sstore(uint32_t key, uint32_t value);
+uint32_t sload32(uint32_t key, vaddr_t out_buffer);
+uint32_t sload256(const u256 *key, vaddr_t out_buffer);
+uint32_t sstore32(uint32_t key, uint32_t value, vaddr_t buffer);
+uint32_t sstore256(const u256 *key, const u256 *value, vaddr_t buffer);
 
 // Context
 void caller(vaddr_t out);      // Write 20-byte caller address to out
@@ -90,8 +92,29 @@ void return_(uint32_t value);  // Success with 32-bit return value
 void revert(void);             // Abort, discard storage changes
 
 // Events
-void log(vaddr_t *topics, uint32_t topics_count, vaddr_t data, uint32_t data_len);
+void log(const topic_t *topics, uint32_t topics_count, vaddr_t data, uint32_t data_len);
 ```
+
+### Calling another contract
+
+See [forward](examples/forward/main.c) for a complete example.
+
+```c
+uint32_t call(const address_t *target, const void *data, uint32_t len,
+              uint32_t gas, uint32_t *result);
+```
+
+Returns 1 for success and 0 for failure. The optional result pointer
+receives the 32-bit return value or zero on failure. The callee sees the
+calling contract as its caller and uses its own storage. No coins move.
+Reentrant calls can see pending writes. Only successful calls merge writes
+and events. Reverting the outer call discards all nested changes.
+
+Each call costs 5,000 gas plus 1 per accepted input byte and the gas used
+by the callee. The child budget is capped at the remaining gas. An explicit
+revert consumes the child's full budget. Missing code, zero gas limit, input
+over 64 KiB or depth beyond 8 frames (including the entry contract) return
+failure. Invalid input pointers or insufficient gas for overhead abort the caller.
 
 ### Memory Layout
 
@@ -108,9 +131,10 @@ void log(vaddr_t *topics, uint32_t topics_count, vaddr_t data, uint32_t data_len
 #define COUNTER_KEY 0
 
 int main(void) {
-    uint32_t value = sload(COUNTER_KEY, 0x1000);
+    static uint8_t buf[64] __attribute__((aligned(64)));
+    uint32_t value = sload32(COUNTER_KEY, (vaddr_t)buf);
     value += 1;
-    sstore(COUNTER_KEY, value);
+    sstore32(COUNTER_KEY, value, (vaddr_t)buf);
     return_(value);
     return 0;
 }
@@ -122,24 +146,42 @@ int main(void) {
 # Using the build helper
 python build.py examples/counter/main.c counter.bin
 
-# Or manually:
-riscv-none-elf-gcc -march=rv32i -mabi=ilp32 \
-  -nostdlib -nostartfiles -ffreestanding -fno-builtin \
-  -O2 -g -Wall -Wextra \
-  -I c_sdk/include \
-  -T c_sdk/linker/rv32i.ld \
-  c_sdk/lib/crt0.S examples/counter/main.c -o counter.elf
-
-riscv-none-elf-objcopy -O binary --only-section=.text counter.elf counter.bin
 ```
+
+Set RISCV_PREFIX to select a different toolchain prefix, e.g. riscv64-unknown-elf-.
+Use build.py for both link passes. DVM starts with zeroed RAM separate from
+instruction bytes. The first link collects constants and initialized data at
+0x100000. The second embeds startup instructions to populate RAM on every call.
+Large initializers increase bytecode size and gas consumption.
+
+Storage uses little-endian u256 words in C (w[0] is least significant).
+Wrappers convert keys and values to big-endian host slots. Rebuilding changes
+contract addresses and the storage encoding compared with the original SDK.
+Event topics are contiguous 32-byte raw digests.
+
+## Example protocols
+
+These examples are for local testing. Deployment stores code only. The first
+call selects the initial token holder or multisig configuration. Do not use
+these examples for funds on a public network.
+
+- Token accepts empty calldata once to initialize the caller's balance.
+  Amounts are unsigned little-endian 32-bit integers.
+- Multisig records approvals only. Empty initialization selects the caller
+  as sole owner. Alternatively send 0, threshold, count (one byte each)
+  followed by up to ten distinct 20-byte owner addresses. Membership is fixed.
+  Methods 5, 6 and 7 return count, threshold and nonce. Method 8 accepts
+  a 32-byte digest followed by exactly threshold pairs of public key (32 bytes)
+  and signature (64 bytes). Sign the contract address, current nonce (4 bytes
+  little-endian) and digest concatenated in that order. Slot 4 holds the latest
+  approved digest as a little-endian integer. Methods 1–4 revert because
+  execution and configuration changes are unsupported.
 
 ## Testing
 
 ```bash
-# Run all SDK tests
-python -m pytest test_c_sdk.py -v
-
-# Tests compile examples and execute them via the DVM
+# From the repository root
+python -m unittest c_sdk.test_c_sdk -v
 ```
 
 ## Deployment

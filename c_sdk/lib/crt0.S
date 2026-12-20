@@ -12,10 +12,13 @@ _start:
     /* Stack pointer at top of 4 MiB memory */
     li sp, 0x00400000
 
+    call dvm_init
+
     /* Call main() */
     call main
 
     /* If main returns, revert (should not happen for contracts) */
+    li a6, 0
     li a0, 6          /* SYS_REVERT = 6 */
     ecall
 

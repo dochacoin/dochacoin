@@ -19,6 +19,7 @@ Syscall numbers (``a0``):
     2  SSTORE        a1 = key, a2 = value       -> a0 = 1 on success
     3  CALLER                                   -> a0 = caller address (160-bit)
     4  ADDRESS                                  -> a0 = this contract address (160-bit)
+    5  CALL          a1 = target, a2 = data, a3 = size, a4 = gas -> a0 = ok, a6 = u32 LE
     6  REVERT                                   -> aborts the call, writes discarded
     7  CALLDATALENGTH                           -> a0 = calldata length in bytes
     8  CALLDATAREAD  a1 = mem addr, a2 = offset, a3 = max bytes -> a0 = copied
@@ -52,6 +53,10 @@ SYS_SLOAD = 1
 SYS_SSTORE = 2
 SYS_CALLER = 3
 SYS_ADDRESS = 4
+SYS_CALL = 5
+CALL_BASE_GAS = 5000
+MAX_CALL_DEPTH = 8  # includes the transaction entry frame
+MAX_CALL_BYTES = 1 << 16
 SYS_REVERT = 6
 SYS_CALLDATALENGTH = 7
 SYS_CALLDATAREAD = 8
@@ -130,7 +135,9 @@ class _Host:
     """Syscall handler bound to one contract call."""
 
     def __init__(self, address: bytes, caller: bytes, calldata: bytes,
-                 overlay: dict, reader):
+                 overlay: dict, reader, code_reader, depth: int):
+        self.code_reader = code_reader
+        self.depth = depth
         self.address = bytes(address)
         self.caller = bytes(caller)
         self.calldata = bytes(calldata)
@@ -178,6 +185,32 @@ class _Host:
         if not dvm.charge_gas(base + bytes_charged * price):
             raise Revert()
 
+    def _load(self, key: bytes) -> int:
+        return self.overlay[key] if key in self.overlay else self.reader(key)
+
+    def _call(self, target: int, data: int, size: int, limit: int) -> tuple[bytes, int]:
+        failed = (bytes(4), 0)
+        self._pay(0, 0, CALL_BASE_GAS)
+        if self.depth >= MAX_CALL_DEPTH or size > MAX_CALL_BYTES or not limit:
+            return failed
+        self._pay(size, GAS_PER_BYTE_CALLDATA)
+        address = self._read(target, 20)
+        payload = self._read(data, size) if size else b""
+        code = self.code_reader(address)
+        if code is None:
+            return failed
+        child = dvm.run_nested(
+            execute_contract, code, address, self.address, payload,
+            min(limit, dvm.gas_left()), self._load, self.code_reader, self.depth + 1,
+        )
+        self._pay(0, 0, child.gas_used)
+        if not child.success:
+            return failed
+        self.overlay.update(child.writes)
+        self.events.extend(child.events)
+        value = int.from_bytes(child.return_data, "big") if child.return_data else child.result or 0
+        return (value & 0xFFFFFFFF).to_bytes(4, "little"), 1
+
     def _dispatch(self, a0: int, a1: int, a2: int, a3: int,
                   a4: int, buf: bytes) -> tuple[bytes | None, int]:
         if a0 == SYS_SLOAD:
@@ -194,7 +227,7 @@ class _Host:
                 # Old direct ABI: a1 = key directly
                 key_int = a1 & MASK256
             key = storage_key(self.address, key_int)
-            value = self.overlay.get(key, self.reader(key))
+            value = self._load(key)
             # Write the 32-byte value to the output buffer at a6 (passed as buf)
             # The DVM will copy buf back to VM memory at a6
             return (value.to_bytes(32, "big"), value)
@@ -221,6 +254,8 @@ class _Host:
         if a0 == SYS_ADDRESS:
             value = int.from_bytes(self.address, "big")
             return (value.to_bytes(32, "big"), value)
+        if a0 == SYS_CALL:
+            return self._call(a1, a2, a3, a4)
         if a0 == SYS_REVERT:
             raise Revert()
         if a0 == SYS_CALLDATALENGTH:
@@ -274,7 +309,8 @@ class _Host:
 
 # ``dvm`` keeps the gas balance and the memory pointer of the running call in
 # module-level state (a syscall cannot return the remaining gas as a value
-# without changing the ABI).  Only one execution may be in flight at a time;
+# without changing the ABI). Nested executions save both in dvm.run_nested.
+# Only one thread may execute at a time;
 # today the GIL makes the interpreter atomic, but that is an accident of the
 # implementation, so the invariant is enforced here.
 _EXECUTION_LOCK = threading.RLock()
@@ -282,7 +318,7 @@ _EXECUTION_LOCK = threading.RLock()
 
 def execute_contract(code: bytes, address: bytes, caller: bytes,
                      calldata: bytes = b"", gas: int = DEFAULT_GAS,
-                     reader=None) -> CallResult:
+                     reader=None, code_reader=None, depth: int = 1) -> CallResult:
     """Run ``code`` as the contract at ``address`` on behalf of ``caller``.
 
     ``calldata`` is the raw byte payload of the call (``tx.data`` for a
@@ -295,7 +331,9 @@ def execute_contract(code: bytes, address: bytes, caller: bytes,
     if reader is None:
         reader = db.read_raw
     overlay: dict = {}
-    host = _Host(address, caller, bytes(calldata), overlay, reader)
+    if code_reader is None:
+        code_reader = db.read_code
+    host = _Host(address, caller, bytes(calldata), overlay, reader, code_reader, depth)
     with _EXECUTION_LOCK:
         try:
             result, gas_left = dvm.execute(bytes(code), gas, host)
@@ -303,9 +341,9 @@ def execute_contract(code: bytes, address: bytes, caller: bytes,
             if host.returned:
                 return CallResult(True, None, gas - dvm.gas_left(), dict(overlay),
                                   host.return_data[:RETURN_DATA_SIZE], host.events)
-            return CallResult(False, None, gas, {}, b"", host.events)
+            return CallResult(False, None, gas)
     if result is None:
-        return CallResult(False, None, gas - gas_left, {}, b"", host.events)
+        return CallResult(False, None, gas - gas_left)
     return CallResult(True, result, gas - gas_left, dict(overlay), b"", host.events)
 
 

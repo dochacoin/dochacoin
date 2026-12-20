@@ -17,6 +17,7 @@ import blake3
 
 import db
 import identity
+import mempool_policy
 import p2p
 import smartcontract
 from dHeavyHash import dHeavyHash
@@ -564,10 +565,13 @@ def _execute_block(block: Block, read=None, read_nonce=None,
     base_code = read_code or db.read_code
 
     def reader(key: bytes) -> int:
-        return storage.get(key, base_read(key))
+        return storage[key] if key in storage else base_read(key)
 
     def nonce_of(address: bytes) -> int:
-        return nonces.get(address, base_nonce(address))
+        return nonces[address] if address in nonces else base_nonce(address)
+
+    def code_of(address: bytes) -> bytes | None:
+        return code[address] if address in code else base_code(address)
 
     def sender_balance(address: bytes) -> int:
         return reader(balance_key(address))
@@ -596,14 +600,14 @@ def _execute_block(block: Block, read=None, read_nonce=None,
             code[address] = bytes(tx.data)
             results.append((0, tx.gas, b"", []))
         elif tx.kind == 2:  # contract call
-            bytecode = code.get(tx.receiver) or base_code(tx.receiver)
+            bytecode = code_of(tx.receiver)
             if bytecode is None:
                 results.append((1, 0, b"", []))
                 continue
             budget = min(tx.gas, MAX_TX_GAS)
             result = smartcontract.execute_contract(
                 bytecode, tx.receiver, tx.sender, bytes(tx.data),
-                budget, reader,
+                budget, reader, code_reader=code_of,
             )
             if result.success:
                 storage.update(result.writes)
@@ -813,10 +817,11 @@ def block_parent(block: Block) -> Block | None:
     if not any(want):
         return None
     with _lock:
-        history = list(blockchain)
-    for candidate in reversed(history):
-        if candidate.height == block.height - 1 and candidate.hash() == want:
-            return candidate
+        if 0 < block.height <= len(blockchain):
+            candidate = blockchain[block.height - 1]
+            if candidate.hash() == want:
+                return candidate
+            return _orphans.get(want)
     raw = db.readblock(block.height - 1) if block.height > 0 else None
     if raw is not None:
         stored = Block.deserialize(raw)
@@ -831,15 +836,17 @@ def _walk_back(head: Block, want: bytes, limit: int) -> list[Block] | None:
     Follows parent hashes, so a branch that diverges from the stored chain
     loses its link.  Returns None when the walk is too long or breaks.
     """
-    if bytes(head.previous_hash) == bytes(want):
-        return []
-    if limit <= 0:
-        return None
-    parent = block_parent(head)
-    if parent is None:
-        return None
-    rest = _walk_back(parent, want, limit - 1)
-    return None if rest is None else [*rest, head]
+    branch: list[Block] = []
+    while head.previous_hash != want:
+        if len(branch) >= limit:
+            return None
+        parent = block_parent(head)
+        if parent is None:
+            return None
+        branch.append(head)
+        head = parent
+    branch.reverse()
+    return branch
 
 
 # Minimum difficulty ratio: fork's average block weight must be at least this
@@ -872,10 +879,12 @@ def _try_reorg(new_tip: Block) -> bool:
     # Headers must chain; the transactions are checked by the replay in
     # ``_adopt_branch``, which executes them against the branch's own state
     # rather than against ours (a nonce may already be used on our branch).
-    for index in range(1, len(branch)):
-        if not _validate_header(branch[index], branch[index - 1]):
-            log.debug("fork block %d failed validation", branch[index].height)
+    parent = blockchain[0]
+    for block in branch:
+        if not _validate_header(block, parent):
+            log.debug("fork block %d failed validation", block.height)
             return False
+        parent = block
 
     target = [blockchain[0], *branch]
     base = 1
@@ -898,10 +907,9 @@ def _try_reorg(new_tip: Block) -> bool:
                     fork_avg_weight, main_avg_weight, fork_avg_weight / main_avg_weight)
         return False
 
+    dropped = len(blockchain) - base
     if not _adopt_branch(target):
         return False
-
-    dropped = len(blockchain) - base
     log.warning("reorg: dropped %d blocks, adopted a fork of weight %d",
                 dropped, new_tip.cumulative_weight)
     return True
@@ -942,7 +950,9 @@ def _adopt_branch(target: list[Block]) -> bool:
         applied = _execute_block(block, reader, nonce_of, code_of)
         if applied is None:
             return False
-        storage, code, nonces, _results = applied
+        storage, code, nonces, results = applied
+        if not _results_match(block, results):
+            return False
         for key, value in storage.items():
             write(key, value)
         for address, bytecode in code.items():
@@ -953,18 +963,11 @@ def _adopt_branch(target: list[Block]) -> bool:
     db.rewrite_chain(blocks, target[-1].hash(), state)
     blockchain[:] = target
     _prune_orphans()
-    # Transactions orphaned by the reorg were never applied, so their nonces
-    # are free again; they can still make it into a later block.
-    for tx in orphaned:
-        # A transaction that was not on the winning branch becomes doable.
-        try:
-            if not tx.verify() or tx.kind not in (0, 1, 2):
-                continue
-            if tx.nonce < db.read_nonce(tx.sender):
-                continue
-        except (ValueError, TypeError):
-            continue
-        mempool.append(tx)
+    # Revalidate against the new state, including dependencies across the fork.
+    pending = [*mempool, *orphaned]
+    mempool.clear()
+    for tx in sorted(pending, key=lambda item: item.nonce):
+        add_transaction(tx.with_result(0, 0, b""))
     return True
 
 
@@ -995,9 +998,8 @@ def _commit_block(block: Block, applied: tuple) -> bool:
     db.commit_block(block.height, block.serialize(), block.hash(), storage, code,
                     nonces=nonces)
     blockchain.append(block)
-    # Drop included transactions from the mempool
-    included = {tx.hash() for tx in block.transactions}
-    mempool[:] = [tx for tx in mempool if tx.hash() not in included]
+    # A peer may have confirmed a different transaction with the same nonce.
+    mempool[:] = [tx for tx in mempool if tx.nonce >= nonces.get(tx.sender, 0)]
     log.info("Block %d accepted (%d txs)", block.height, len(block.transactions))
     return True
 
@@ -1029,8 +1031,11 @@ def create_genesis() -> Block:
 def next_nonce(address: bytes) -> int:
     """Nonce the next transaction from ``address`` must carry."""
     with _lock:
-        queued = sum(1 for t in mempool if bytes(t.sender) == bytes(address))
-        return db.read_nonce(address) + queued
+        queued = {t.nonce for t in mempool if t.sender == address}
+        expected = db.read_nonce(address)
+        while expected in queued:
+            expected += 1
+        return expected
 
 
 def pending_spend(address: bytes) -> int:
@@ -1077,13 +1082,10 @@ def add_transaction(tx: Transaction) -> bool:
         # transaction has a higher fee (gas_price). This provides DoS
         # protection against cheap transaction flooding.
         if len(mempool) >= MEMPOOL_MAX_TXS:
-            # Find the transaction with the lowest gas_price
-            lowest_idx = min(range(len(mempool)), key=lambda i: mempool[i].gas_price)
-            lowest_tx = mempool[lowest_idx]
-            if tx.gas_price <= lowest_tx.gas_price:
-                return False  # new tx is not better than the worst in mempool
-            # Evict the lowest fee transaction
-            mempool.pop(lowest_idx)
+            victim = mempool_policy.eviction_candidate(mempool, tx)
+            if victim is None:
+                return False
+            mempool.remove(victim)
 
         mempool.append(tx)
         return True
@@ -1123,8 +1125,8 @@ def mempool_stats() -> dict:
 def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
     """Pick affordable transactions for the next block, prioritized by fee.
 
-    Transactions are sorted by gas_price descending so that higher-fee
-    transactions are included first.  Returns ``(selected, rejected)``.
+    Each sender competes on the price of its next nonce.
+    Returns ``(selected, rejected)``.
     Only permanently invalid transactions are rejected (bad signature,
     self-transfer, non-positive amount, nonce already used).  Transactions
     that merely do not fit this block — gas or size caps, a nonce gap —
@@ -1135,23 +1137,25 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
     balances: dict[bytes, int] = {}
     nonces: dict[bytes, int] = {}
     gas = 0
-    size = 32 + 32 + 8 + 8 + 32 + 8 + 20 + 4   # empty block header + tx count
+    size = len(Block().serialize())
 
     def bal(address: bytes) -> int:
         key = balance_key(address)
-        return balances.get(key, db.read_raw(key))
+        if key not in balances:
+            balances[key] = db.read_raw(key)
+        return balances[key]
 
-    # Sort mempool by gas_price descending (highest fee first)
-    # This ensures the block includes the most valuable transactions
-    sorted_mempool = sorted(mempool, key=lambda t: t.gas_price, reverse=True)
-
-    for tx in sorted_mempool:
+    for tx in mempool_policy.fee_order(mempool):
         if len(selected) >= limit:
             break
-        expected = nonces.get(bytes(tx.sender), db.read_nonce(tx.sender))
+        if tx.sender not in nonces:
+            nonces[tx.sender] = db.read_nonce(tx.sender)
+        expected = nonces[tx.sender]
         if tx.nonce < expected:
             rejected.append(tx)        # nonce already spent: permanently invalid
             continue
+        if tx.nonce != expected:
+            continue  # wait for the gap filler
         if not tx.verify() or tx.kind not in (0, 1, 2):
             rejected.append(tx)
             continue
@@ -1167,8 +1171,6 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
         if bal(tx.sender) < tx_cost(tx):
             rejected.append(tx)        # cannot be paid yet, drop it
             continue
-        if tx.nonce != expected:
-            continue                   # nonce gap: wait for the gap filler
         tx_size = len(tx.serialize())
         if tx_size > MAX_TX_SIZE:
             rejected.append(tx)        # can never fit any block

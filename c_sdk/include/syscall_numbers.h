@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* AUTO-GENERATED from smartcontract.py - DO NOT EDIT */
 
 #ifndef SYSCALL_NUMBERS_H
@@ -7,6 +8,7 @@
 #define SYS_SSTORE 2
 #define SYS_CALLER 3
 #define SYS_ADDRESS 4
+#define SYS_CALL 5
 #define SYS_REVERT 6
 #define SYS_CALLDATALENGTH 7
 #define SYS_CALLDATAREAD 8

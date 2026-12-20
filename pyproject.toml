@@ -40,6 +40,7 @@ files = [
     "db.py",
     "identity.py",
     "main.py",
+    "mempool_policy.py",
     "node.py",
     "p2p.py",
     "smartcontract.py",
