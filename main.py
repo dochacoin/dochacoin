@@ -41,6 +41,8 @@ def configure_logging(tui_mode: bool) -> logs.LogStore | None:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    if argv is None:
+        argv = sys.argv[1:]
     parser = argparse.ArgumentParser(description="Dochacoin node", prog="dochacoin")
     subparsers = parser.add_subparsers(dest="command", help="Commands")
 
@@ -72,16 +74,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     cli.add_wallet_subparser(subparsers)
 
     # If no command given, default to "node" for backward compatibility
-    if argv is not None and argv and not argv[0].startswith("-"):
-        # Check if it's a known subcommand
-        if argv[0] in ("node", "wallet"):
-            pass  # explicit command
-        else:
-            # No subcommand, default to node
-            argv = ["node", *argv]
-    elif argv is None or not argv:
-        # No args, default to node
-        argv = ["node"]
+    if not argv or argv[0] not in ("node", "wallet", "-h", "--help"):
+        argv = ["node", *argv]
 
     return parser.parse_args(argv)
 

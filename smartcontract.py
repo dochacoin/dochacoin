@@ -28,6 +28,11 @@ Syscall numbers (``a0``):
                                                 -> a0 = 1 valid / 0 invalid
     11 RETURN        a1 = value                 -> finishes successfully with
                                                    that 256-bit return value
+    13 BALANCE       a1 = address ptr, a2 = output uint256 LE ptr -> a0 = 1
+    14 TRANSFER      a1 = recipient ptr, a2 = amount uint256 LE ptr -> a0 = ok
+    15 CHAINID       -> a0 = network identifier (uint32)
+    16 BLOCKHEIGHT   -> a0 = executing block height (uint32; zero if inactive)
+    17 AA_PHASE      -> a0 = native AA phase (0 ordinary, 1 validation, 2 execution)
 
 Storage is namespaced per contract: the on-chain key is
 ``BLAKE3(address || key)`` so contracts cannot collide with each other
@@ -64,6 +69,21 @@ SYS_BLAKE3 = 9
 SYS_SIGVERIFY = 10
 SYS_RETURN = 11
 SYS_LOG = 12  # a1 = topics addr, a2 = topics count, a3 = data addr, a4 = data len
+SYS_BALANCE = 13
+SYS_TRANSFER = 14
+SYS_CHAINID = 15
+SYS_BLOCKHEIGHT = 16
+SYS_AA_PHASE = 17
+AA_VALIDATION = 1
+AA_EXECUTION = 2
+_VALIDATION_SYSCALLS = frozenset({
+    SYS_SLOAD, SYS_CALLER, SYS_ADDRESS, SYS_REVERT, SYS_CALLDATALENGTH,
+    SYS_CALLDATAREAD, SYS_BLAKE3, SYS_SIGVERIFY, SYS_RETURN, SYS_CHAINID,
+    SYS_BLOCKHEIGHT, SYS_AA_PHASE,
+})
+CHAIN_ID = 1337
+BALANCE_BASE_GAS = 5000
+TRANSFER_BASE_GAS = 15000
 
 # Must cover SIGVERIFY_BASE_GAS so a single verification is affordable.
 DEFAULT_GAS = 200_000
@@ -135,9 +155,13 @@ class _Host:
     """Syscall handler bound to one contract call."""
 
     def __init__(self, address: bytes, caller: bytes, calldata: bytes,
-                 overlay: dict, reader, code_reader, depth: int):
+                 overlay: dict, reader, code_reader, depth: int, native_balances: bool,
+                 block_height: int | None, aa_phase: int):
         self.code_reader = code_reader
         self.depth = depth
+        self.native_balances = native_balances
+        self.block_height = block_height
+        self.aa_phase = aa_phase
         self.address = bytes(address)
         self.caller = bytes(caller)
         self.calldata = bytes(calldata)
@@ -202,6 +226,7 @@ class _Host:
         child = dvm.run_nested(
             execute_contract, code, address, self.address, payload,
             min(limit, dvm.gas_left()), self._load, self.code_reader, self.depth + 1,
+            self.native_balances, self.block_height, 0,
         )
         self._pay(0, 0, child.gas_used)
         if not child.success:
@@ -211,8 +236,27 @@ class _Host:
         value = int.from_bytes(child.return_data, "big") if child.return_data else child.result or 0
         return (value & 0xFFFFFFFF).to_bytes(4, "little"), 1
 
+    def _transfer(self, recipient: bytes, amount: int) -> bool:
+        sender_key = db.balance_db_key(self.address)
+        recipient_key = db.balance_db_key(recipient)
+        sender_balance = self._load(sender_key)
+        if amount > sender_balance:
+            return False
+        if recipient_key == sender_key or amount == 0:
+            return True
+        recipient_balance = self._load(recipient_key)
+        if amount > MASK256 - recipient_balance:
+            return False
+        self.overlay[sender_key] = sender_balance - amount
+        self.overlay[recipient_key] = recipient_balance + amount
+        return True
+
     def _dispatch(self, a0: int, a1: int, a2: int, a3: int,
                   a4: int, buf: bytes) -> tuple[bytes | None, int]:
+        if self.aa_phase == AA_VALIDATION and a0 not in _VALIDATION_SYSCALLS:
+            raise Revert()
+        if a0 == SYS_AA_PHASE:
+            return (None, self.aa_phase)
         if a0 == SYS_SLOAD:
             # Check if using new pointer-based ABI (a1 is a VM pointer to key, a6 buffer is used)
             # New ABI: a1 = pointer to key in VM memory (32 bytes), a6 = out buffer
@@ -304,6 +348,20 @@ class _Host:
             data = self._read(a3, a4) if a4 > 0 else b""
             self.events.append((topics, data))
             return (None, 1)
+        if self.native_balances and a0 == SYS_CHAINID:
+            return (None, CHAIN_ID)
+        if self.native_balances and a0 == SYS_BLOCKHEIGHT and self.block_height is not None:
+            return (None, self.block_height)
+        if self.native_balances and a0 == SYS_BALANCE:
+            self._pay(0, 0, BALANCE_BASE_GAS)
+            value = self._load(db.balance_db_key(self._read(a1, 20)))
+            self._write(a2, value.to_bytes(32, "little"))
+            return (None, 1)
+        if self.native_balances and a0 == SYS_TRANSFER:
+            self._pay(0, 0, TRANSFER_BASE_GAS)
+            recipient = self._read(a1, 20)
+            amount = int.from_bytes(self._read(a2, 32), "little")
+            return (None, int(self._transfer(recipient, amount)))
         return (None, 0)
 
 
@@ -318,7 +376,9 @@ _EXECUTION_LOCK = threading.RLock()
 
 def execute_contract(code: bytes, address: bytes, caller: bytes,
                      calldata: bytes = b"", gas: int = DEFAULT_GAS,
-                     reader=None, code_reader=None, depth: int = 1) -> CallResult:
+                     reader=None, code_reader=None, depth: int = 1,
+                     native_balances: bool = False, block_height: int | None = None,
+                     aa_phase: int = 0) -> CallResult:
     """Run ``code`` as the contract at ``address`` on behalf of ``caller``.
 
     ``calldata`` is the raw byte payload of the call (``tx.data`` for a
@@ -327,13 +387,22 @@ def execute_contract(code: bytes, address: bytes, caller: bytes,
     RocksDB via ``db.read_raw``.  On success the returned ``writes`` dict
     holds the storage changes to persist; on revert/out-of-gas it is empty.
     A syscall RETURN finishes the call successfully with ``return_data``.
+    The consensus caller supplies a nonzero uint32 block height when AA v0.2
+    is active. The value is shared by every nested call.
+    Native account validation is read-only and cannot invoke other contracts.
+    The execution phase permits regular syscalls. Nested calls are ordinary.
     """
+    if block_height is not None and not 1 <= block_height <= 0xFFFFFFFF:
+        raise ValueError("Invalid DVM block height")
+    if aa_phase not in (0, AA_VALIDATION, AA_EXECUTION):
+        raise ValueError("Invalid native AA phase")
     if reader is None:
         reader = db.read_raw
     overlay: dict = {}
     if code_reader is None:
         code_reader = db.read_code
-    host = _Host(address, caller, bytes(calldata), overlay, reader, code_reader, depth)
+    host = _Host(address, caller, bytes(calldata), overlay, reader, code_reader,
+                 depth, native_balances, block_height, aa_phase)
     with _EXECUTION_LOCK:
         try:
             result, gas_left = dvm.execute(bytes(code), gas, host)

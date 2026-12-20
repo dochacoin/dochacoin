@@ -77,6 +77,30 @@ static inline void dvm_address(uint32_t number, vaddr_t out) {
 static inline void caller(vaddr_t out) { dvm_address(SYS_CALLER, out); }
 static inline void address(vaddr_t out) { dvm_address(SYS_ADDRESS, out); }
 
+// Native balances use little-endian u256 values directly in VM memory.
+static inline uint32_t balance(const address_t *target, u256 *out) {
+    return dvm_ecall(SYS_BALANCE, (vaddr_t)target, (vaddr_t)out, 0, 0, 0);
+}
+
+static inline uint32_t chain_id(void) {
+    return dvm_ecall(SYS_CHAINID, 0, 0, 0, 0, 0);
+}
+
+// Zero indicates that the AA v0.2 block-height syscall is inactive.
+static inline uint32_t block_height(void) {
+    return dvm_ecall(SYS_BLOCKHEIGHT, 0, 0, 0, 0, 0);
+}
+
+// 0: ordinary call, 1: native validation, 2: native execution.
+static inline uint32_t aa_phase(void) {
+    return dvm_ecall(SYS_AA_PHASE, 0, 0, 0, 0, 0);
+}
+
+// Only the executing contract's own balance can fund this transfer.
+static inline uint32_t transfer(const address_t *target, const u256 *amount) {
+    return dvm_ecall(SYS_TRANSFER, (vaddr_t)target, (vaddr_t)amount, 0, 0, 0);
+}
+
 // Returns 1 on success. Optional result receives zero on failure.
 static inline uint32_t call(const address_t *target, const void *data, uint32_t len,
                             uint32_t gas, uint32_t *result) {

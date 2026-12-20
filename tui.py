@@ -11,6 +11,7 @@ instead of taking the interface down.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import ClassVar
 
@@ -35,6 +36,8 @@ from textual.widgets import (
 
 import logs
 from logs import LOG_CAPACITY, LOG_LEVELS, LogEntry, LogStore, format_log_entry
+from native_tui import NativeAccountPanel
+from paymaster_tui import PaymasterPanel
 
 log = logging.getLogger("dochacoin.tui")
 
@@ -96,6 +99,12 @@ class DochacoinApp(App):
     .field-row Input { width: 1fr; }
     .field-row Button { width: 16; }
     #wallet-address, #wallet-balance { padding: 0 1; }
+    #smart-form { height: 1fr; padding: 0 1; }
+    #smart-form Label { margin-top: 1; }
+    #smart-form Button { width: 100%; }
+    #smart-form TextArea { height: 5; }
+    #smart-info, #smart-addresses, #smart-result { height: auto; }
+    #smart-info, #smart-result { background: $boost; padding: 1; }
     """
 
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
@@ -103,6 +112,9 @@ class DochacoinApp(App):
         ("t", "show_wallet", "Кошелёк"),
         ("s", "show_scanner", "Сканер"),
         ("d", "show_contracts", "Контракты"),
+        ("a", "show_smart_account", "Smart Account"),
+        ("p", "show_paymaster", "Paymaster"),
+        ("n", "show_native", "Native AA"),
         ("l", "show_logs", "Логи"),
         ("q", "quit", "Выход"),
     ]
@@ -113,6 +125,8 @@ class DochacoinApp(App):
         self._transactions: list[dict] | None = None
         self._visible_txs: list[dict] = []
         self._scanning = False
+        self._smart_busy = False
+        self._smart_reviewed: tuple[str, str] | None = None
         # ``main.py`` builds the store before the node starts so that boot
         # records survive; a bare app (tests) makes its own.
         self.log_store = log_store if log_store is not None else LogStore()
@@ -154,6 +168,57 @@ class DochacoinApp(App):
                     yield Input(placeholder="100000", id="call-gas")
                 with Horizontal(classes="field-row"):
                     yield Button("Вызвать", id="call", variant="primary")
+            with TabPane("Smart Account", id="tab-smart"), VerticalScroll(id="smart-form"):
+                yield Static(
+                    "Операции исполняются после подтверждения блока. "
+                    "Газ оплачивает обычный кошелёк узла.", markup=False
+                )
+                yield Static("", id="smart-network", markup=False)
+                yield Button("Создать Smart Account", id="smart-create", variant="primary")
+                yield Static("", id="smart-addresses", markup=False)
+                yield Label("Адрес Smart Account")
+                yield Input(placeholder="40 hex-символов", id="smart-address")
+                yield Button("Обновить список и состояние", id="smart-refresh")
+                yield Static("", id="smart-info", markup=False)
+                yield Input(placeholder="Домен (64 hex-символа)", id="smart-domain")
+                yield Button("Импортировать адрес и домен", id="smart-import")
+                yield Label("Пополнение (нанодоч)")
+                yield Input(placeholder="1000", id="smart-fund-amount")
+                yield Button("Пополнить", id="smart-fund")
+                yield Label("Перевод из Smart Account")
+                yield Input(placeholder="Адрес получателя (hex)", id="smart-recipient")
+                yield Input(placeholder="Сумма (нанодоч)", id="smart-amount")
+                yield Input(value="500000", placeholder="Газ", id="smart-gas")
+                yield Button("Отправить", id="smart-send", variant="primary")
+                yield Label("Смена владельцев")
+                yield Input(placeholder="Порог подписей", id="smart-threshold")
+                yield Input(placeholder="Публичные ключи через пробел", id="smart-owners")
+                yield Checkbox("Подтверждаю новые ключи и порог", id="smart-confirm-rotate")
+                yield Button("Сменить владельцев", id="smart-rotate")
+                yield Button("Подготовить смену для multisig", id="smart-prepare-rotation")
+                yield Label("Пакет действий (JSON)")
+                yield Static(
+                    'Пример пакета из перевода и вызова\n'
+                    '[{"to":"адрес","amount":1},{"to":"адрес","gas":10000,"data":"ff"}]',
+                    markup=False,
+                )
+                yield TextArea("", id="smart-actions")
+                yield Button("Исполнить пакет", id="smart-batch")
+                yield Button("Подготовить пакет для multisig", id="smart-prepare")
+                yield Label("Тело операции multisig (hex)")
+                yield TextArea("", id="smart-body")
+                yield Button("Проверить содержимое операции", id="smart-describe")
+                yield Static("", id="smart-preview", markup=False)
+                yield Checkbox("Подтверждаю содержимое операции", id="smart-confirm-body")
+                yield Button("Подписать локальным ключом", id="smart-approve")
+                yield Label("Подписи операций через пробел (hex)")
+                yield TextArea("", id="smart-approvals")
+                yield Button("Отправить multisig", id="smart-submit")
+                yield Static("", id="smart-result", markup=False)
+            with TabPane("Paymaster", id="tab-paymaster"):
+                yield PaymasterPanel(self.controller)
+            with TabPane("Native AA", id="tab-native"):
+                yield NativeAccountPanel(self.controller)
             with TabPane("Сканер", id="tab-scanner"):
                 yield Input(placeholder="Поиск по хешу или адресу", id="scan-search")
                 yield Static("Загрузка…", id="scan-count")
@@ -174,9 +239,9 @@ class DochacoinApp(App):
         logs.attach_store(self.log_store)
         for table_id, columns in (
             ("peers-table", ("Пир",)),
-            ("scan-table", ("Блок", "Статус", "Тип", "Сумма", "От", "Кому", "Хеш")),
+            ("scan-table", ("Блок", "Статус", "Тип", "Сумма", "От", "Кому / плательщик", "Хеш")),
             ("blocks-table", ("Выс.", "Хеш", "TX", "Майнер")),
-            ("mempool-table", ("Хеш", "От", "Кому", "Сумма")),
+            ("mempool-table", ("Хеш", "От", "Кому / плательщик", "Сумма")),
         ):
             table = self.query_one(f"#{table_id}", DataTable)
             table.add_columns(*columns)
@@ -200,6 +265,8 @@ class DochacoinApp(App):
 
     @on(TabbedContent.TabActivated)
     def refresh_scanner(self) -> None:
+        if not self.is_running:
+            return
         if self.query_one(TabbedContent).active == "tab-scanner" and not self._scanning:
             self._scanning = True
             self.run_worker(self._read_transactions())
@@ -234,7 +301,7 @@ class DochacoinApp(App):
             if tx["hash"] == selected:
                 cursor = i
             status = {None: "Ожидает", 0: "Успех", 1: "Ошибка"}[tx["status"]]
-            kind = ("Перевод", "Деплой", "Вызов")[tx["kind"]]
+            kind = ("Перевод", "Деплой", "Вызов", "Native AA")[tx["kind"]]
             table.add_row("—" if tx["height"] is None else str(tx["height"]),
                           status, kind, str(tx["amount"]), shorten(tx["sender"], 8),
                           shorten(tx["receiver"], 8), shorten(tx["hash"], 10))
@@ -251,9 +318,10 @@ class DochacoinApp(App):
         details = "Нет совпадений" if self._transactions else "Транзакций пока нет"
         if row < len(self._visible_txs):
             tx = self._visible_txs[row]
+            receiver_label = "Плательщик комиссии" if tx["kind"] == 3 else "Получатель"
             details = (f"Хеш   {tx['hash']}\n"
                        f"Отправитель {tx['sender']}\n"
-                       f"Получатель  {tx['receiver']}\n"
+                       f"{receiver_label}  {tx['receiver']}\n"
                        f"Сумма {tx['amount']}   Комиссия {tx['fee']}   Nonce {tx['nonce']}")
         self.query_one("#scan-details", Static).update(details)
 
@@ -300,6 +368,9 @@ class DochacoinApp(App):
             self._render_logs(entries, total)
 
     def refresh_stats(self) -> None:
+        # App timers can still tick while the panel's HTTP listener shuts down.
+        if not self.is_running:
+            return
         try:
             stats = self.controller.stats()
         except Exception as exc:
@@ -352,12 +423,29 @@ class DochacoinApp(App):
     def action_show_contracts(self) -> None:
         self.query_one(TabbedContent).active = "tab-contracts"
 
+    def action_show_smart_account(self) -> None:
+        self.query_one(TabbedContent).active = "tab-smart"
+
+    def action_show_paymaster(self) -> None:
+        self.query_one(TabbedContent).active = "tab-paymaster"
+
+    def action_show_native(self) -> None:
+        self.query_one(TabbedContent).active = "tab-native"
+
+    @on(TabbedContent.TabActivated)
+    def refresh_smart_account(self) -> None:
+        if self.query_one(TabbedContent).active == "tab-smart":
+            self._start_smart_action("smart-refresh")
+
     def action_show_logs(self) -> None:
         self.query_one(TabbedContent).active = "tab-logs"
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
         if button_id is None:
+            return
+        if button_id.startswith("smart-"):
+            self._start_smart_action(button_id)
             return
         handler = {
             "send-tx": self._send_transfer,
@@ -366,6 +454,153 @@ class DochacoinApp(App):
         }.get(button_id)
         if handler is not None:
             handler()
+
+    def _smart_input(self, field: str) -> str:
+        return self.query_one(f"#smart-{field}", Input).value.strip()
+
+    def _smart_text(self, field: str) -> str:
+        return self.query_one(f"#smart-{field}", TextArea).text.strip()
+
+    def _start_smart_action(self, action: str) -> None:
+        if self._smart_busy:
+            return
+        self._smart_busy = True
+        for button in self.query("#smart-form Button").results(Button):
+            button.disabled = True
+        self.run_worker(self._smart_action(action))
+
+    async def _smart_action(self, action: str) -> None:
+        result = self.query_one("#smart-result", Static)
+        summary = self.query_one("#smart-info", Static)
+        address_input = self.query_one("#smart-address", Input)
+        try:
+            from smart_wallet import SmartWallet
+
+            address = address_input.value.strip()
+            service = SmartWallet(self.controller)
+            if action == "smart-refresh":
+                active, signer = await asyncio.to_thread(service.status)
+                network = "Smart Account активен" if active else "Smart Account не активирован"
+                self.query_one("#smart-network", Static).update(
+                    "\n".join((network, "Публичный ключ узла", signer))
+                )
+            if action == "smart-create":
+                address = await asyncio.to_thread(service.create)
+                address_input.value = address
+                result.update(f"Деплой отправлен. Адрес {address}")
+                self.notify(f"Деплой отправлен. Адрес {address}")
+            elif action != "smart-refresh":
+                if not address:
+                    raise ValueError("Укажите адрес Smart Account")
+                gas = self._smart_input("gas")
+                if action == "smart-fund":
+                    txid = await asyncio.to_thread(
+                        service.fund, address, int(self._smart_input("fund-amount"))
+                    )
+                elif action == "smart-send":
+                    txid = await asyncio.to_thread(
+                        service.send, address, self._smart_input("recipient"),
+                        int(self._smart_input("amount")), int(gas),
+                    )
+                elif action == "smart-rotate":
+                    if not self.query_one("#smart-confirm-rotate", Checkbox).value:
+                        raise ValueError("Подтвердите ключи и порог перед сменой владельцев")
+                    txid = await asyncio.to_thread(
+                        service.rotate, address, int(self._smart_input("threshold")),
+                        self._smart_input("owners").split(), int(gas),
+                    )
+                    self.query_one("#smart-confirm-rotate", Checkbox).value = False
+                elif action == "smart-batch":
+                    txid = await asyncio.to_thread(
+                        service.batch, address, json.loads(self._smart_text("actions")), int(gas),
+                    )
+                elif action in ("smart-prepare", "smart-prepare-rotation"):
+                    if action == "smart-prepare":
+                        body = await asyncio.to_thread(
+                            service.prepare, address, json.loads(self._smart_text("actions"))
+                        )
+                    else:
+                        body = await asyncio.to_thread(
+                            service.prepare_rotation, address,
+                            int(self._smart_input("threshold")), self._smart_input("owners").split()
+                        )
+                    self.query_one("#smart-body", TextArea).text = body
+                    self.query_one("#smart-approvals", TextArea).text = ""
+                    self.query_one("#smart-confirm-body", Checkbox).value = False
+                    self._smart_reviewed = None
+                    self.notify("Тело операции готово для проверки и подписания")
+                    txid = None
+                elif action == "smart-import":
+                    await asyncio.to_thread(service.import_account, address,
+                                            self._smart_input("domain"))
+                    txid = None
+                    result.update("Smart Account импортирован")
+                elif action == "smart-describe":
+                    body = self._smart_text("body")
+                    described = await asyncio.to_thread(service.describe, body)
+                    self.query_one("#smart-preview", Static).update(
+                        f"Smart Account {address}\n"
+                        + json.dumps(described, ensure_ascii=False, indent=2)
+                    )
+                    self._smart_reviewed = (address, body)
+                    self.query_one("#smart-confirm-body", Checkbox).value = False
+                    txid = None
+                elif action == "smart-approve":
+                    body = self._smart_text("body")
+                    if (self._smart_reviewed != (address, body)
+                            or not self.query_one("#smart-confirm-body", Checkbox).value):
+                        raise ValueError("Проверьте и подтвердите содержимое операции")
+                    approval = await asyncio.to_thread(
+                        service.approve, address, body
+                    )
+                    self.query_one("#smart-approvals", TextArea).text = approval
+                    txid = None
+                    result.update("Подпись получена. Передайте её остальным участникам.")
+                    self.query_one("#smart-confirm-body", Checkbox).value = False
+                elif action == "smart-submit":
+                    txid = await asyncio.to_thread(
+                        service.submit, address, self._smart_text("body"),
+                        self._smart_text("approvals").split(), int(gas),
+                    )
+                else:
+                    raise ValueError("Неизвестное действие Smart Account")
+                if txid is not None:
+                    result.update(f"Транзакция отправлена. Хеш {txid}")
+                    self.notify(f"Транзакция отправлена. Хеш {txid}")
+                    self._log_line(f"Smart Account: транзакция отправлена: {txid}")
+
+            addresses = await asyncio.to_thread(service.addresses)
+            self.query_one("#smart-addresses", Static).update(
+                "Сохранённые адреса\n" + ("\n".join(addresses) if addresses else "Нет")
+            )
+            if not address and addresses:
+                address = addresses[0]
+                address_input.value = address
+            if address:
+                try:
+                    info = await asyncio.to_thread(service.info, address)
+                except Exception as exc:
+                    summary.update(f"Состояние недоступно. {exc}")
+                else:
+                    labels = {
+                        "balance": "Баланс (нанодоч)", "nonce": "Nonce", "threshold": "Порог",
+                        "owners": "Владельцев", "domain": "Домен", "address": "Адрес",
+                    }
+                    status = "Контракт подтверждён" if info.get("deployed") else "Ожидает деплоя"
+                    summary.update(status + "\n" + "\n".join(
+                        f"{label}  {info[key]}" for key, label in labels.items()
+                        if info.get(key) is not None
+                    ))
+            else:
+                summary.update("Выберите адрес или создайте Smart Account")
+        except Exception as exc:
+            self.log_error(exc)
+            result.update(f"Ошибка. {exc}")
+            self.notify(str(exc), severity="error")
+        finally:
+            for button in self.query("#smart-form Button").results(Button):
+                button.disabled = False
+            self._smart_busy = False
 
     def _send_transfer(self) -> None:
         receiver = self.query_one("#tx-receiver", Input).value.strip()

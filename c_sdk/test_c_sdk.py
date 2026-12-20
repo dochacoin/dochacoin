@@ -45,7 +45,7 @@ class TestCContract(unittest.TestCase):
         # Check syscalls.h has all syscall wrappers
         syscalls = (sdk_root / "include" / "syscalls.h").read_text()
         for func in ["sload", "sstore", "caller", "address", "calldatalen", "calldatacopy",
-                      "blake3", "sigverify", "return_", "revert", "log"]:
+                      "blake3", "sigverify", "return_", "revert", "log", "balance", "transfer"]:
             assert func in syscalls, f"Missing syscall wrapper: {func}"
 
         # Check string.h has string functions
@@ -93,6 +93,11 @@ class TestCContract(unittest.TestCase):
             "SYS_SIGVERIFY": 10,
             "SYS_RETURN": 11,
             "SYS_LOG": 12,
+            "SYS_BALANCE": 13,
+            "SYS_TRANSFER": 14,
+            "SYS_CHAINID": 15,
+            "SYS_BLOCKHEIGHT": 16,
+            "SYS_AA_PHASE": 17,
         }
 
         for name, value in expected.items():

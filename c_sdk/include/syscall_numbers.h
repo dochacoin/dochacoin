@@ -16,5 +16,10 @@
 #define SYS_SIGVERIFY 10
 #define SYS_RETURN 11
 #define SYS_LOG 12
+#define SYS_BALANCE 13
+#define SYS_TRANSFER 14
+#define SYS_CHAINID 15
+#define SYS_BLOCKHEIGHT 16
+#define SYS_AA_PHASE 17
 
 #endif

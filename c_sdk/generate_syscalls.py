@@ -19,6 +19,11 @@ SYSCALLS = {
     "SYS_SIGVERIFY": smartcontract.SYS_SIGVERIFY,
     "SYS_RETURN": smartcontract.SYS_RETURN,
     "SYS_LOG": smartcontract.SYS_LOG,
+    "SYS_BALANCE": smartcontract.SYS_BALANCE,
+    "SYS_TRANSFER": smartcontract.SYS_TRANSFER,
+    "SYS_CHAINID": smartcontract.SYS_CHAINID,
+    "SYS_BLOCKHEIGHT": smartcontract.SYS_BLOCKHEIGHT,
+    "SYS_AA_PHASE": smartcontract.SYS_AA_PHASE,
 }
 
 header = """/* SPDX-License-Identifier: GPL-3.0-or-later */

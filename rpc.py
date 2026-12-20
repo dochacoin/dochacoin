@@ -26,7 +26,6 @@ from aiohttp.web_response import Response
 
 import chain
 import db
-import identity
 import node
 import p2p
 import smartcontract
@@ -46,7 +45,7 @@ FILTER_PENDING = "pending"
 FILTER_LOGS = "logs"
 
 # Chain ID for Dochacoin
-CHAIN_ID = 1337
+CHAIN_ID = smartcontract.CHAIN_ID
 
 # Default gas price (nanodoch per gas unit)
 DEFAULT_GAS_PRICE = 1
@@ -390,6 +389,10 @@ class RPCServer:
             "eth_blockNumber": self._block_number,
             "dochacoin_chainId": self._chain_id,
             "eth_chainId": self._chain_id,
+            "dochacoin_aaActive": self._aa_active,
+            "dochacoin_aaV2Active": self._aa_v2_active,
+            "dochacoin_nativeAAActive": self._native_aa_active,
+            "dochacoin_simulateNativeTransaction": self._simulate_native,
             "dochacoin_gasPrice": self._gas_price,
             "eth_gasPrice": self._gas_price,
 
@@ -442,7 +445,7 @@ class RPCServer:
             raise RPCError(INVALID_PARAMS, "Transaction signature verification failed")
 
         # Add to mempool via chain (this also checks nonce, balance, etc.)
-        if not chain.add_transaction(tx):
+        if not await asyncio.to_thread(chain.add_transaction, tx):
             raise RPCError(
                 INVALID_PARAMS, "Transaction rejected: nonce, balance, or validation failure"
             )
@@ -488,24 +491,25 @@ class RPCServer:
 
         calldata = parse_hex_bytes(data)
 
-        # Use the controller's wallet as the caller for read-only calls
-        caller = self.controller.wallet.address
+        caller = parse_hex_bytes(call_obj.get("from", self.controller.wallet.address))
+        if len(caller) != 20 or gas < 0:
+            raise RPCError(INVALID_PARAMS, "Invalid caller address or gas")
 
-        # Execute the contract call without persisting
-        import smartcontract
-        code = db.read_code(address)
-        if code is None:
-            return "0x"  # Contract doesn't exist
+        def simulate() -> str:
+            # Keep the read-only execution on a consistent chain state.
+            with chain._lock:
+                code = db.read_code(address)
+                if code is None:
+                    return "0x"
+                height = len(chain.blockchain)
+                result = smartcontract.execute_contract(
+                    code, address, caller, calldata, min(gas, chain.MAX_TX_GAS), db.read_raw,
+                    native_balances=chain.native_balances_enabled(height),
+                    block_height=chain.aa_v2_block_height(height),
+                )
+                return hex_bytes(result.return_data[:8]) if result.success else "0x"
 
-        result = smartcontract.execute_contract(
-            code, address, caller, calldata, min(gas, chain.MAX_TX_GAS), db.read_raw
-        )
-
-        if result.success:
-            return hex_bytes(result.return_data[:8])
-        else:
-            # Return empty for revert (eth_call returns empty on revert)
-            return "0x"
+        return await asyncio.to_thread(simulate)
 
     async def _get_block_by_number(self, params: list) -> dict | None:
         """Get block by number or tag."""
@@ -592,9 +596,56 @@ class RPCServer:
         """Get chain ID."""
         return hex_int(CHAIN_ID)
 
+    async def _aa_active(self, params: list) -> bool:
+        """Whether smart account syscalls are enabled for the next block."""
+        if params:
+            raise RPCError(INVALID_PARAMS, "aaActive takes no parameters")
+        with chain._lock:
+            return chain.native_balances_enabled(len(chain.blockchain))
+
     async def _gas_price(self, params: list) -> str:
         """Get current gas price."""
         return hex_int(DEFAULT_GAS_PRICE)
+
+    async def _aa_v2_active(self, params: list) -> bool:
+        """Whether AA v0.2 syscalls are enabled for the next block."""
+        if params:
+            raise RPCError(INVALID_PARAMS, "aaV2Active takes no parameters")
+        with chain._lock:
+            return chain.aa_v2_enabled(len(chain.blockchain))
+
+    async def _native_aa_active(self, params: list) -> bool:
+        if params:
+            raise RPCError(INVALID_PARAMS, "nativeAAActive takes no parameters")
+        with chain._lock:
+            return chain.native_aa_enabled(len(chain.blockchain))
+
+    async def _simulate_native(self, params: list) -> dict:
+        """Simulate one signed operation against confirmed state without publishing it."""
+        if len(params) != 1:
+            raise RPCError(INVALID_PARAMS, "Expected one signed native transaction")
+        try:
+            raw = parse_hex_bytes(params[0])
+            tx = chain.Transaction.deserialize(raw)
+            if tx.kind != chain.TX_ACCOUNT_OPERATION or tx.serialize() != raw:
+                raise ValueError("Expected canonical native transaction")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RPCError(INVALID_PARAMS, "Malformed native transaction") from exc
+
+        def simulate() -> dict:
+            with chain._lock:
+                height = len(chain.blockchain)
+                applied = chain._execute_block(chain.Block(transactions=[tx], height=height))
+                if applied is None:
+                    raise RPCError(INVALID_PARAMS, "Native transaction validation failed")
+                status, remaining, data, _ = applied[3][0]
+                return {
+                    "success": status == 0, "gasUsed": hex_int(tx.gas - remaining),
+                    "fee": hex_int(chain.tx_fee(tx)), "feePayer": tx.receiver.hex(),
+                    "returnData": hex_bytes(data), "blockNumber": hex_int(height),
+                }
+
+        return await asyncio.to_thread(simulate)
 
     async def _estimate_gas(self, params: list) -> str:
         """Estimate gas for a call."""
@@ -617,25 +668,26 @@ class RPCServer:
             raise RPCError(INVALID_PARAMS, "Invalid 'to' address length")
 
         calldata = parse_hex_bytes(data)
-        caller = self.controller.wallet.address
+        caller = parse_hex_bytes(call_obj.get("from", self.controller.wallet.address))
+        if len(caller) != 20 or gas < 0:
+            raise RPCError(INVALID_PARAMS, "Invalid caller address or gas")
 
-        code = db.read_code(address)
-        if code is None:
-            return hex_int(21000)  # Base cost for contract creation / simple transfer
+        def estimate() -> str:
+            with chain._lock:
+                code = db.read_code(address)
+                if code is None:
+                    return hex_int(21000)
+                height = len(chain.blockchain)
+                result = smartcontract.execute_contract(
+                    code, address, caller, calldata, min(gas, chain.MAX_TX_GAS), db.read_raw,
+                    native_balances=chain.native_balances_enabled(height),
+                    block_height=chain.aa_v2_block_height(height),
+                )
+                if result.success:
+                    return hex_int(min(result.gas_used + 10000, chain.MAX_TX_GAS))
+                return hex_int(min(gas, chain.MAX_TX_GAS))
 
-        import smartcontract
-        # Do a dry run with max gas to see how much is used
-        result = smartcontract.execute_contract(
-            code, address, caller, calldata, min(gas, chain.MAX_TX_GAS), db.read_raw
-        )
-
-        if result.success:
-            # Return gas used with some buffer
-            gas_used = result.gas_used
-            return hex_int(min(gas_used + 10000, chain.MAX_TX_GAS))
-        else:
-            # Revert: return a high estimate
-            return hex_int(min(gas, chain.MAX_TX_GAS))
+        return await asyncio.to_thread(estimate)
 
     async def _get_transaction_count(self, params: list) -> str:
         """Get transaction count (nonce) for an address."""
@@ -1064,7 +1116,8 @@ class RPCServer:
             "blockNumber": hex_int(block.height),
             "transactionIndex": hex_int(block.transactions.index(tx)),
             "from": tx.sender.hex(),
-            "to": tx.receiver.hex() if tx.kind != 1 else None,
+            "to": (tx.sender.hex() if tx.kind == chain.TX_ACCOUNT_OPERATION
+                   else tx.receiver.hex() if tx.kind != 1 else None),
             "value": hex_int(tx.amount),
             "gas": hex_int(tx.gas),
             "gasPrice": hex_int(tx.gas_price),
@@ -1072,7 +1125,10 @@ class RPCServer:
             "v": "0x1",  # Simplified - not using EIP-155
             "r": "0x" + tx.signature[:32].hex(),
             "s": "0x" + tx.signature[32:].hex(),
-            "type": hex_int(0),  # Legacy transaction type
+            "type": hex_int(3 if tx.kind == chain.TX_ACCOUNT_OPERATION else 0),
+            **({"feePayer": tx.receiver.hex(),
+                "authorization": tx.additional_info.hex()}
+               if tx.kind == chain.TX_ACCOUNT_OPERATION else {}),
         }
 
     def _transaction_receipt_to_rpc(
@@ -1093,18 +1149,21 @@ class RPCServer:
             "blockHash": block.hash().hex(),
             "blockNumber": hex_int(block.height),
             "from": tx.sender.hex(),
-            "to": tx.receiver.hex() if tx.kind != 1 else None,
+            "to": (tx.sender.hex() if tx.kind == chain.TX_ACCOUNT_OPERATION
+                   else tx.receiver.hex() if tx.kind != 1 else None),
             "cumulativeGasUsed": hex_int(
                 sum(t.gas for t in block.transactions[: tx_index + 1])
             ),
             "gasUsed": hex_int(tx.gas - tx.gas_left),
             "contractAddress": (
-                None if tx.kind != 1 else identity.address_from_pubkey(tx.pubkey).hex()
+                None if tx.kind != 1 else smartcontract.contract_address(tx.data).hex()
             ),
             "logs": logs,
             "status": hex_int(1 if tx.status == 0 else 0),
             "effectiveGasPrice": hex_int(tx.gas_price),
-            "type": hex_int(0),
+            "type": hex_int(3 if tx.kind == chain.TX_ACCOUNT_OPERATION else 0),
+            **({"feePayer": tx.receiver.hex()}
+               if tx.kind == chain.TX_ACCOUNT_OPERATION else {}),
         }
 
 

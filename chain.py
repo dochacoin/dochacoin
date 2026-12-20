@@ -34,6 +34,15 @@ GENESIS_SENDER = b"\x00" * 20
 BLOCK_INTERVAL = 1  # seconds between blocks (target)
 MAX_TXS_PER_BLOCK = 1000
 SCHEMA = 4
+# Consensus upgrade. Assign a common height only in a coordinated network release.
+AA_ACTIVATION_HEIGHT: int | None = None
+AA_V2_ACTIVATION_HEIGHT: int | None = None
+NATIVE_AA_ACTIVATION_HEIGHT: int | None = None
+TX_ACCOUNT_OPERATION = 3
+NATIVE_ACCOUNT_MARKER = b"dochacoin:native-account:v1".ljust(32, b"\x00")
+NATIVE_VALIDATION_GAS = 1_200_000
+MAX_NATIVE_ACTION = 16 * 1024
+MAX_NATIVE_PROOF = 4096
 BLOCK_REWARD = 50 * 10**9   # nanodoch: 1 DCH = 10**9 nanodoch; balances too
 GENESIS_TIMESTAMP = 1735689600  # 2025-01-01T00:00:00Z, fixed so every node agrees
 GENESIS_MINER = b"\x00" * 20
@@ -132,18 +141,27 @@ class Transaction:
             gas=self.gas, gas_price=self.gas_price, data=self.data,
             nonce=self.nonce, pubkey=bytes(wallet.public_key),
         )
-        tx.signature = wallet.sign(TX_SIGNING_PREFIX + tx.unsigned_serialize())
+        tx.signature = wallet.sign(tx.signing_message())
         return tx
+
+    def signing_message(self) -> bytes:
+        prefix = TX_SIGNING_PREFIX
+        if self.kind == TX_ACCOUNT_OPERATION:
+            prefix = b"dochacoin:native-envelope:v1:" + smartcontract.CHAIN_ID.to_bytes(4, "big")
+        return prefix + self.unsigned_serialize()
+
     def verify(self) -> bool:
-        """True when pubkey matches sender and the signature is valid."""
+        """Verify the envelope only. Native authority also requires DVM validation."""
         if len(self.sender) != 20 or len(self.receiver) != 20:
             return False
         if len(self.pubkey) != 32 or len(self.signature) != 64:
             return False
-        if identity.address_from_pubkey(self.pubkey) != bytes(self.sender):
+        # A self-paying account authorizes its fee through native_digest.
+        # Otherwise the external payer must countersign the complete proof.
+        self_paid = self.kind == TX_ACCOUNT_OPERATION and self.receiver == self.sender
+        if not self_paid and identity.address_from_pubkey(self.pubkey) != fee_payer(self):
             return False
-        return identity.verify(self.pubkey, TX_SIGNING_PREFIX + self.unsigned_serialize(),
-                               self.signature)
+        return identity.verify(self.pubkey, self.signing_message(), self.signature)
 
     @classmethod
     def deserialize(cls, raw: bytes) -> Transaction:
@@ -188,6 +206,8 @@ class Transaction:
         result = raw[off:off + result_len]
         if len(result) != result_len:
             raise ValueError("transaction truncated")
+        if kind == TX_ACCOUNT_OPERATION and off + result_len != len(raw):
+            raise ValueError("trailing bytes in native transaction")
         return cls(sender=sender, receiver=receiver, amount=amount,
                    additional_info=info, kind=kind, gas=gas,
                    gas_price=gas_price, data=data, nonce=nonce,
@@ -498,19 +518,19 @@ def result_fields_ok(tx: Transaction) -> bool:
     """
     if len(tx.return_data) > MAX_RETURN_DATA:
         return False
-    if tx.kind == 2:
+    if tx.kind in (2, TX_ACCOUNT_OPERATION):
         return tx.status in (0, 1) and 0 <= tx.gas_left <= tx.gas
     return (tx.status == 0 and not tx.return_data
             and tx.gas_left in (0, tx.gas))
 
 
-def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
+def _valid_envelope(tx: Transaction, balance: int, expected_nonce: int) -> bool:
     """Consensus rules for one transaction inside a block."""
     if not tx_ranges_ok(tx):
         return False
     if len(tx.serialize()) > MAX_TX_SIZE:
         return False
-    if tx.kind not in (0, 1, 2):
+    if tx.kind not in (0, 1, 2, TX_ACCOUNT_OPERATION):
         return False
     if tx.gas < 0 or tx.gas > MAX_TX_GAS:
         return False
@@ -518,6 +538,12 @@ def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
         return False          # the miner is never paid for its work
     if tx.kind == 2 and tx.gas <= 0:
         return False          # a contract call must declare its gas
+    if tx.kind == TX_ACCOUNT_OPERATION and (
+        tx.amount != 0 or tx.gas <= NATIVE_VALIDATION_GAS or tx.nonce >= UINT64_MAX
+        or not 1 <= len(tx.data) <= MAX_NATIVE_ACTION
+        or not 1 <= len(tx.additional_info) <= MAX_NATIVE_PROOF
+    ):
+        return False
     if not result_fields_ok(tx):
         return False
     if tx.nonce != expected_nonce:
@@ -536,14 +562,75 @@ def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
     return True
 
 
+def fee_payer(tx: Transaction) -> bytes:
+    return bytes(tx.receiver if tx.kind == TX_ACCOUNT_OPERATION else tx.sender)
+
+
+def native_digest(tx: Transaction) -> bytes:
+    """Account approval binds the entire unsigned intent except the proof itself."""
+    if tx.kind != TX_ACCOUNT_OPERATION:
+        raise ValueError("Expected a native account operation")
+    return BLAKE3(b"dochacoin:native-intent:v1:" + smartcontract.CHAIN_ID.to_bytes(4, "big")
+                  + replace(tx, additional_info=b"").unsigned_serialize())
+
+
+def native_aa_enabled(height: int) -> bool:
+    return (NATIVE_AA_ACTIVATION_HEIGHT is not None
+            and height >= NATIVE_AA_ACTIVATION_HEIGHT and aa_v2_enabled(height))
+
+
+def _validation_cost(tx: Transaction, balance: int, expected_nonce: int,
+                     height: int, read, read_code) -> int | None:
+    if not _valid_envelope(tx, balance, expected_nonce):
+        return None
+    if tx.kind != TX_ACCOUNT_OPERATION:
+        return 0
+    if not native_aa_enabled(height):
+        return None
+    code = read_code(tx.sender)
+    if not code or not code.endswith(NATIVE_ACCOUNT_MARKER):
+        return None
+    payload = (native_digest(tx) + len(tx.data).to_bytes(4, "little")
+               + bytes(tx.data) + bytes(tx.additional_info))
+    result = smartcontract.execute_contract(
+        code, tx.sender, fee_payer(tx), payload, NATIVE_VALIDATION_GAS,
+        read, code_reader=read_code, native_balances=True, block_height=height,
+        aa_phase=smartcontract.AA_VALIDATION,
+    )
+    if (not result.success or result.return_data != (1).to_bytes(8, "big")
+            or result.writes or result.events):
+        return None
+    return result.gas_used
+
+
+def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
+    """Check confirmed state at the next height. Balance belongs to fee_payer."""
+    return _validation_cost(tx, balance, expected_nonce, len(blockchain),
+                            db.read_raw, db.read_code) is not None
+
+
 def tx_fee(tx: Transaction) -> int:
-    """What the sender pays for the gas it declared: gas * gas_price."""
+    """Full fee charged to the designated payer."""
     return int(tx.gas) * int(tx.gas_price)
 
 
 def tx_cost(tx: Transaction) -> int:
-    """Everything a sender must hold to have this transaction included."""
+    """Balance required from the payer for inclusion, before account execution."""
     return tx_fee(tx) + (tx.amount if tx.kind == 0 else 0)
+
+
+def native_balances_enabled(height: int) -> bool:
+    return AA_ACTIVATION_HEIGHT is not None and height >= AA_ACTIVATION_HEIGHT
+
+
+def aa_v2_enabled(height: int) -> bool:
+    # Reserve zero as the inactive syscall result and prevent height wraparound.
+    return (native_balances_enabled(height) and 1 <= height <= 0xFFFFFFFF
+            and AA_V2_ACTIVATION_HEIGHT is not None and height >= AA_V2_ACTIVATION_HEIGHT)
+
+
+def aa_v2_block_height(height: int) -> int | None:
+    return height if aa_v2_enabled(height) else None
 
 
 def _execute_block(block: Block, read=None, read_nonce=None,
@@ -586,28 +673,35 @@ def _execute_block(block: Block, read=None, read_nonce=None,
         total_gas += tx.gas
         if total_gas > MAX_BLOCK_GAS:
             return None
-        if not validate_tx(tx, sender_balance(tx.sender), nonce_of(tx.sender)):
+        payer = fee_payer(tx)
+        validation_cost = _validation_cost(tx, sender_balance(payer), nonce_of(tx.sender),
+                                           block.height, reader, code_of)
+        if validation_cost is None:
             return None
         nonces[bytes(tx.sender)] = nonce_of(tx.sender) + 1
         # The declared cost is paid in full, whatever gas the run used: the
         # unused part is simply not refunded.
         fee = tx_fee(tx)
         fees += fee
-        sender_key = balance_key(tx.sender)
-        storage[sender_key] = sender_balance(tx.sender) - fee
+        storage[balance_key(payer)] = sender_balance(payer) - fee
         if tx.kind == 1:  # deploy
             address = smartcontract.contract_address(tx.data)
             code[address] = bytes(tx.data)
             results.append((0, tx.gas, b"", []))
-        elif tx.kind == 2:  # contract call
-            bytecode = code_of(tx.receiver)
+        elif tx.kind in (2, TX_ACCOUNT_OPERATION):
+            native = tx.kind == TX_ACCOUNT_OPERATION
+            target = tx.sender if native else tx.receiver
+            bytecode = code_of(target)
             if bytecode is None:
                 results.append((1, 0, b"", []))
                 continue
-            budget = min(tx.gas, MAX_TX_GAS)
+            budget = tx.gas - validation_cost
             result = smartcontract.execute_contract(
-                bytecode, tx.receiver, tx.sender, bytes(tx.data),
+                bytecode, target, payer, bytes(tx.data),
                 budget, reader, code_reader=code_of,
+                native_balances=native_balances_enabled(block.height),
+                block_height=aa_v2_block_height(block.height),
+                aa_phase=smartcontract.AA_EXECUTION if native else 0,
             )
             if result.success:
                 storage.update(result.writes)
@@ -974,7 +1068,11 @@ def _adopt_branch(target: list[Block]) -> bool:
 def tx_nonce_free(tx: Transaction, add) -> bool:
     """Re-add ``tx`` through ``add`` when its nonce is still unused."""
     try:
-        if not tx.verify() or tx.kind not in (0, 1, 2):
+        if not tx.verify() or tx.kind not in (0, 1, 2, TX_ACCOUNT_OPERATION):
+            return False
+        if tx.kind == TX_ACCOUNT_OPERATION and not validate_tx(
+            tx, available_balance(fee_payer(tx)), next_nonce(tx.sender)
+        ):
             return False
         if tx.nonce < db.read_nonce(tx.sender):
             return False
@@ -1040,8 +1138,7 @@ def next_nonce(address: bytes) -> int:
 
 def pending_spend(address: bytes) -> int:
     """Balance committed by ``address``'s mempool transactions: fees + transfers."""
-    return sum(tx_cost(t) for t in mempool
-               if bytes(t.sender) == bytes(address))
+    return sum(tx_cost(t) for t in mempool if fee_payer(t) == bytes(address))
 
 
 def available_balance(address: bytes) -> int:
@@ -1050,30 +1147,9 @@ def available_balance(address: bytes) -> int:
 
 def add_transaction(tx: Transaction) -> bool:
     with _lock:
-        if not tx_ranges_ok(tx):
+        if not tx_ranges_ok(tx) or len(tx.sender) != 20 or len(tx.receiver) != 20:
             return False
-        if tx.kind not in (0, 1, 2):
-            return False
-        if tx.gas < 0 or tx.gas > MAX_TX_GAS:
-            return False
-        if tx.gas_price < MIN_GAS_PRICE:
-            return False
-        if tx.kind == 2 and tx.gas <= 0:
-            return False
-        if not result_fields_ok(tx):
-            return False
-        if len(tx.serialize()) > MAX_TX_SIZE:
-            return False
-        if tx.kind == 0:
-            if tx.amount <= 0:
-                return False
-            if bytes(tx.sender) == bytes(tx.receiver):
-                return False
-        if available_balance(tx.sender) < tx_cost(tx):
-            return False
-        if not tx.verify():
-            return False
-        if tx.nonce != next_nonce(tx.sender):
+        if not validate_tx(tx, available_balance(fee_payer(tx)), next_nonce(tx.sender)):
             return False
         if any(t.hash() == tx.hash() for t in mempool):
             return False
@@ -1122,28 +1198,30 @@ def mempool_stats() -> dict:
         }
 
 
-def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
-    """Pick affordable transactions for the next block, prioritized by fee.
-
-    Each sender competes on the price of its next nonce.
-    Returns ``(selected, rejected)``.
-    Only permanently invalid transactions are rejected (bad signature,
-    self-transfer, non-positive amount, nonce already used).  Transactions
-    that merely do not fit this block — gas or size caps, a nonce gap —
-    stay in the mempool and get retried next round.
-    """
+def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK,
+                        miner: bytes = GENESIS_MINER) -> tuple[list, list]:
+    """Choose affordable queue heads, replaying the overlay for native authorization."""
     selected: list[Transaction] = []
     rejected: list[Transaction] = []
-    balances: dict[bytes, int] = {}
+    state: dict[bytes, int] = {}
     nonces: dict[bytes, int] = {}
+    staged_code: dict[bytes, bytes] = {}
+    mixed = any(tx.kind == TX_ACCOUNT_OPERATION for tx in mempool)
+    height = len(blockchain)
     gas = 0
     size = len(Block().serialize())
 
-    def bal(address: bytes) -> int:
-        key = balance_key(address)
-        if key not in balances:
-            balances[key] = db.read_raw(key)
-        return balances[key]
+    def read(key: bytes) -> int:
+        if key not in state:
+            state[key] = db.read_raw(key)
+        return state[key]
+
+    def read_code(address: bytes) -> bytes | None:
+        return staged_code[address] if address in staged_code else db.read_code(address)
+
+    if mixed and any(miner):
+        key = balance_key(miner)
+        state[key] = read(key) + BLOCK_REWARD
 
     for tx in mempool_policy.fee_order(mempool):
         if len(selected) >= limit:
@@ -1151,43 +1229,43 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
         if tx.sender not in nonces:
             nonces[tx.sender] = db.read_nonce(tx.sender)
         expected = nonces[tx.sender]
-        if tx.nonce < expected:
-            rejected.append(tx)        # nonce already spent: permanently invalid
+        if tx.nonce < expected or not tx_ranges_ok(tx):
+            rejected.append(tx)
             continue
         if tx.nonce != expected:
-            continue  # wait for the gap filler
-        if not tx.verify() or tx.kind not in (0, 1, 2):
-            rejected.append(tx)
-            continue
-        if not result_fields_ok(tx):
-            rejected.append(tx)        # result fields do not fit the kind
-            continue
-        if tx.kind == 0 and (tx.amount <= 0 or bytes(tx.sender) == bytes(tx.receiver)):
-            rejected.append(tx)
-            continue
-        if tx.gas_price < MIN_GAS_PRICE:
-            rejected.append(tx)
-            continue
-        if bal(tx.sender) < tx_cost(tx):
-            rejected.append(tx)        # cannot be paid yet, drop it
             continue
         tx_size = len(tx.serialize())
-        if tx_size > MAX_TX_SIZE:
-            rejected.append(tx)        # can never fit any block
+        if tx_size > MAX_TX_SIZE or tx.gas > MAX_TX_GAS:
+            rejected.append(tx)
             continue
-        if gas + tx.gas > MAX_BLOCK_GAS:
-            continue                   # does not fit TOGETHER, but later ones may
-        if size + 4 + tx_size > MAX_BLOCK_SIZE:
-            continue                   # block is full; the rest waits
-
+        if tx.kind in (2, TX_ACCOUNT_OPERATION):
+            tx_size += MAX_RETURN_DATA - len(tx.return_data)
+        if gas + tx.gas > MAX_BLOCK_GAS or size + 4 + tx_size > MAX_BLOCK_SIZE:
+            continue
+        if mixed:
+            # Earlier calls may change an account's authority or the payer's funds.
+            # Stage without a coinbase; the miner receives fees only at block end.
+            trial = _execute_block(Block(transactions=[tx], height=height),
+                                   read, nonces.__getitem__, read_code)
+            if trial is None:
+                rejected.append(tx)
+                continue
+            writes, deployed, _, _ = trial
+            writes.pop(db.events_db_key(height), None)
+            state.update(writes)
+            staged_code.update(deployed)
+        else:
+            sender_key = balance_key(tx.sender)
+            if not _valid_envelope(tx, read(sender_key), expected):
+                rejected.append(tx)
+                continue
+            state[sender_key] -= tx_cost(tx)
+            if tx.kind == 0:
+                receiver_key = balance_key(tx.receiver)
+                state[receiver_key] = read(receiver_key) + tx.amount
         gas += tx.gas
         size += 4 + tx_size
         nonces[bytes(tx.sender)] = expected + 1
-        sender_key = balance_key(tx.sender)
-        balances[sender_key] = bal(tx.sender) - tx_cost(tx)
-        if tx.kind == 0:
-            receiver_key = balance_key(tx.receiver)
-            balances[receiver_key] = bal(tx.receiver) + tx.amount
         selected.append(tx)
     return selected, rejected
 
@@ -1203,7 +1281,7 @@ def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
     with _lock:
         prev = blockchain[-1] if blockchain else None
         height = (prev.height + 1) if prev else 0
-        txs, rejected = _select_mempool_txs()
+        txs, rejected = _select_mempool_txs(miner=bytes(miner).ljust(20, b"\x00")[:20])
         for tx in rejected:
             if tx in mempool:
                 mempool.remove(tx)

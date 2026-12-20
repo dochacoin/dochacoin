@@ -575,7 +575,7 @@ class P2PNode:
                 continue
             peer_id = str(msg.from_id)
             try:
-                result = callback(data)
+                result = await trio.to_thread.run_sync(callback, data)
                 # Score the peer based on callback result
                 if callback is self.on_block_received:
                     if result:
@@ -793,7 +793,7 @@ class P2PNode:
                     if msg is None:
                         continue
                     if msg.get("type") == "block" and self.on_block_received is not None:
-                        self.on_block_received(msg.get("block", {}))
+                        await trio.to_thread.run_sync(self.on_block_received, msg.get("block", {}))
                         blocks_received += 1
                     elif msg.get("type") == "done":
                         # Score based on whether we got useful blocks

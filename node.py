@@ -15,8 +15,10 @@ import threading
 import time
 
 import chain
+import db
 import identity
 import p2p
+import smartcontract
 
 log = logging.getLogger("dochacoin.node")
 
@@ -97,8 +99,49 @@ class NodeController:
             return 0
         return chain.balance_of(address)
 
+    def aa_active(self) -> bool:
+        with chain._lock:
+            return chain.native_balances_enabled(len(chain.blockchain))
+
+    def aa_v2_active(self) -> bool:
+        with chain._lock:
+            return chain.aa_v2_enabled(len(chain.blockchain))
+
+    def native_active(self) -> bool:
+        with chain._lock:
+            return chain.native_aa_enabled(len(chain.blockchain))
+
+    def next_nonce(self, address_hex: str) -> int:
+        address = bytes.fromhex(address_hex.removeprefix("0x"))
+        if len(address) != 20:
+            raise ValueError("Expected a 20-byte address")
+        return chain.next_nonce(address)
+
+    def aa_code(self, address_hex: str) -> bytes | None:
+        return db.read_code(bytes.fromhex(address_hex))
+
+    def height(self) -> int:
+        with chain._lock:
+            return len(chain.blockchain) - 1
+
+    def aa_simulate(self, address_hex: str, calldata: bytes, gas: int,
+                    *, caller: bytes | None = None) -> bytes:
+        with chain._lock:
+            code = self.aa_code(address_hex)
+            if not code:
+                return b""
+            height = len(chain.blockchain)
+            result = smartcontract.execute_contract(
+                code, bytes.fromhex(address_hex), caller or self.wallet.address, calldata, gas,
+                db.read_raw, native_balances=chain.native_balances_enabled(height),
+                block_height=chain.aa_v2_block_height(height),
+            )
+            return result.return_data if result.success else b""
+
     def _submit(self, tx: chain.Transaction) -> str:
-        signed = tx.signed(self._wallet)
+        return self.submit_signed(tx.signed(self._wallet))
+
+    def submit_signed(self, signed: chain.Transaction) -> str:
         if not chain.add_transaction(signed):
             raise ValueError("transaction rejected")
         p2p.broadcast_transaction(signed.to_dict())
@@ -129,7 +172,6 @@ class NodeController:
             nonce=chain.next_nonce(self._wallet.address),
             pubkey=self._wallet.public_key,
         ))
-        import smartcontract
         return smartcontract.contract_address(bytecode).hex()
 
     def call(self, address_hex: str, calldata: bytes = b"",
