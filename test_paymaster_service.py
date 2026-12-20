@@ -48,8 +48,6 @@ class SponsorWorkflow(unittest.IsolatedAsyncioTestCase):
 
             with (
                 patch.object(chain, "blockchain", [chain.Block()]),
-                patch.object(chain, "AA_ACTIVATION_HEIGHT", 1),
-                patch.object(chain, "AA_V2_ACTIVATION_HEIGHT", 1),
                 patch.object(db, "read_code", codes.get),
                 patch.object(db, "read_balance", lambda key: read(db.balance_db_key(key))),
                 patch.object(db, "read_raw", read),

@@ -37,9 +37,6 @@ class NativeChain(unittest.TestCase):
                 blockchain=[],
                 mempool=[],
                 _orphans={},
-                AA_ACTIVATION_HEIGHT=1,
-                AA_V2_ACTIVATION_HEIGHT=1,
-                NATIVE_AA_ACTIVATION_HEIGHT=1,
             )
         )
         self.enterContext(patch("p2p.broadcast_block"))
@@ -68,10 +65,10 @@ class NativeChain(unittest.TestCase):
 
     def test_activation_and_authentication(self):
         tx = self.tx(aa.transfer(self.target, 7))
-        with patch.object(chain, "NATIVE_AA_ACTIVATION_HEIGHT", 2):
+        with patch.object(chain, "blockchain", []):
             self.assertFalse(chain.add_transaction(tx))
-            self.assertIsNone(self.execute(tx))
-            self.assertIsNotNone(self.execute(tx, height=2))
+        self.assertIsNone(self.execute(tx, height=0))
+        self.assertIsNotNone(self.execute(tx, height=1))
         bad = [
             self.tx(tx.data, 0, self.other),
             tx.signed(self.other),

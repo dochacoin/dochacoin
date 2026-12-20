@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Replay signed v4 transactions across the native-balance activation height."""
+"""Replay signed v4 transactions at genesis and the first block."""
 
 import unittest
-from unittest.mock import patch
 
 import chain
 import identity
@@ -24,20 +23,19 @@ class AccountBlockTest(unittest.TestCase):
             *(chain.Transaction(payer.address, account.address, 0, kind=2, nonce=n,
                                 data=data, gas=gas) for n in (2, 3)),
         ]
-        block = chain.Block(transactions=[tx.signed(payer) for tx in txs], height=10)
+        block = chain.Block(transactions=[tx.signed(payer) for tx in txs], height=0)
         initial = {chain.balance_key(payer.address): 100 + 2 * gas}
 
         def replay():
             return chain._execute_block(block, lambda key: initial.get(key, 0),
                                         lambda _: 0, lambda _: None)
 
-        with patch.object(chain, "AA_ACTIVATION_HEIGHT", 11):
-            storage, _, _, results = replay()
-            self.assertEqual([r[0] for r in results], [0, 0, 1, 1])
-            self.assertEqual(storage[chain.balance_key(account.address)], 100)
-            block.height = 11
-            storage, codes, nonces, results = replay()
-            self.assertEqual(replay(), (storage, codes, nonces, results))
+        storage, _, _, results = replay()
+        self.assertEqual([r[0] for r in results], [0, 0, 1, 1])
+        self.assertEqual(storage[chain.balance_key(account.address)], 100)
+        block.height = 1
+        storage, codes, nonces, results = replay()
+        self.assertEqual(replay(), (storage, codes, nonces, results))
         self.assertEqual([r[0] for r in results], [0, 0, 0, 1])
         self.assertEqual(storage[chain.balance_key(account.address)], 55)
         self.assertEqual(storage[chain.balance_key(receiver)], 45)

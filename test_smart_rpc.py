@@ -60,8 +60,7 @@ class TestSmartAccountRpcMethods(unittest.IsolatedAsyncioTestCase):
     async def test_activation_height(self):
         server = rpc.RPCServer(Mock())
         with (
-            patch.object(chain, "blockchain", [Mock()]),
-            patch.object(chain, "AA_ACTIVATION_HEIGHT", 2),
+            patch.object(chain, "blockchain", []),
         ):
             self.assertFalse(await server._dispatch("dochacoin_aaActive", []))
             chain.blockchain.append(Mock())

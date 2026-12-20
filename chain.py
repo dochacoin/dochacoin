@@ -34,10 +34,6 @@ GENESIS_SENDER = b"\x00" * 20
 BLOCK_INTERVAL = 1  # seconds between blocks (target)
 MAX_TXS_PER_BLOCK = 1000
 SCHEMA = 4
-# Consensus upgrade. Assign a common height only in a coordinated network release.
-AA_ACTIVATION_HEIGHT: int | None = None
-AA_V2_ACTIVATION_HEIGHT: int | None = None
-NATIVE_AA_ACTIVATION_HEIGHT: int | None = None
 TX_ACCOUNT_OPERATION = 3
 NATIVE_ACCOUNT_MARKER = b"dochacoin:native-account:v1".ljust(32, b"\x00")
 NATIVE_VALIDATION_GAS = 1_200_000
@@ -575,8 +571,7 @@ def native_digest(tx: Transaction) -> bytes:
 
 
 def native_aa_enabled(height: int) -> bool:
-    return (NATIVE_AA_ACTIVATION_HEIGHT is not None
-            and height >= NATIVE_AA_ACTIVATION_HEIGHT and aa_v2_enabled(height))
+    return aa_v2_enabled(height)
 
 
 def _validation_cost(tx: Transaction, balance: int, expected_nonce: int,
@@ -620,13 +615,12 @@ def tx_cost(tx: Transaction) -> int:
 
 
 def native_balances_enabled(height: int) -> bool:
-    return AA_ACTIVATION_HEIGHT is not None and height >= AA_ACTIVATION_HEIGHT
+    return height > 0  # Genesis is the only block without user transactions.
 
 
 def aa_v2_enabled(height: int) -> bool:
-    # Reserve zero as the inactive syscall result and prevent height wraparound.
-    return (native_balances_enabled(height) and 1 <= height <= 0xFFFFFFFF
-            and AA_V2_ACTIVATION_HEIGHT is not None and height >= AA_V2_ACTIVATION_HEIGHT)
+    # SYS_BLOCKHEIGHT uses a nonzero RV32 word. Never wrap session or grant expiry.
+    return 1 <= height <= 0xFFFFFFFF
 
 
 def aa_v2_block_height(height: int) -> int | None:

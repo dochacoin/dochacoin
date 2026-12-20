@@ -29,11 +29,9 @@ class BlockHeightTest(unittest.TestCase):
         tx = chain.Transaction(wallet.address, address, 0, kind=2,
                                gas=100_000, nonce=0).signed(wallet)
         with (
-            patch.object(chain, "AA_ACTIVATION_HEIGHT", 2),
-            patch.object(chain, "AA_V2_ACTIVATION_HEIGHT", 5),
             patch.object(chain, "blockchain", [Mock()] * 20),
         ):
-            for height, expected in [(4, 0), (5, 5)]:
+            for height, expected in [(0, 0), (1, 1), (5, 5)]:
                 block = chain.Block(transactions=[tx], height=height)
                 replay = chain._execute_block(
                     block, lambda _: 1_000_000, lambda _: 0, lambda _: code,
@@ -41,16 +39,10 @@ class BlockHeightTest(unittest.TestCase):
                 self.assertIsNotNone(replay)
                 self.assertEqual(int.from_bytes(replay[3][0][2], "big"), expected)
 
-    def test_activation_requires_both_upgrades(self):
-        with (
-            patch.object(chain, "AA_ACTIVATION_HEIGHT", 3),
-            patch.object(chain, "AA_V2_ACTIVATION_HEIGHT", 5),
-        ):
-            for height, expected in [(0, None), (4, None), (5, 5), (6, 6),
-                                     (0xFFFFFFFF, 0xFFFFFFFF), (0x100000000, None)]:
-                self.assertEqual(chain.aa_v2_block_height(height), expected)
-            with patch.object(chain, "AA_ACTIVATION_HEIGHT", None):
-                self.assertFalse(chain.aa_v2_enabled(5))
+    def test_height_available_from_first_block(self):
+        for height, expected in [(0, None), (1, 1), (6, 6),
+                                 (0xFFFFFFFF, 0xFFFFFFFF), (0x100000000, None)]:
+            self.assertEqual(chain.aa_v2_block_height(height), expected)
 
     def test_height_and_nested_height(self):
         for code in (HEIGHT, INVOKE):
@@ -75,9 +67,7 @@ class BlockHeightRPC(unittest.IsolatedAsyncioTestCase):
         controller.wallet.address = CALLER
         server = rpc.RPCServer(controller)
         with (
-            patch.object(chain, "blockchain", [Mock()] * 4),
-            patch.object(chain, "AA_ACTIVATION_HEIGHT", 2),
-            patch.object(chain, "AA_V2_ACTIVATION_HEIGHT", 5),
+            patch.object(chain, "blockchain", []),
             patch.object(db, "read_code", return_value=HEIGHT),
             patch.object(sc, "execute_contract",
                          return_value=sc.CallResult(True, 1, 100, return_data=b"\x01")) as execute,
@@ -89,6 +79,6 @@ class BlockHeightRPC(unittest.IsolatedAsyncioTestCase):
             chain.blockchain.append(Mock())
             self.assertTrue(await server._dispatch("dochacoin_aaV2Active", []))
             await server._dispatch("dochacoin_call", params)
-            self.assertEqual(execute.call_args.kwargs["block_height"], 5)
+            self.assertEqual(execute.call_args.kwargs["block_height"], 1)
             await server._dispatch("dochacoin_estimateGas", params)
-            self.assertEqual(execute.call_args.kwargs["block_height"], 5)
+            self.assertEqual(execute.call_args.kwargs["block_height"], 1)

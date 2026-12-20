@@ -59,8 +59,6 @@ class BundlerHTTP(unittest.IsolatedAsyncioTestCase):
                 return state.get(key, 0)
 
             with (
-                patch.object(chain, "AA_ACTIVATION_HEIGHT", 1),
-                patch.object(chain, "AA_V2_ACTIVATION_HEIGHT", 1),
                 patch.object(chain, "blockchain", blocks),
                 patch.object(chain, "mempool", pending),
                 patch.object(db, "read_code", codes.get),

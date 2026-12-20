@@ -53,7 +53,7 @@ class WalletIntegration(unittest.IsolatedAsyncioTestCase):
         cli = SmartWallet(remote)
         other = SmartWallet(cosigner)
         with (
-            patch.object(chain, "AA_ACTIVATION_HEIGHT", 0),
+            patch.object(chain, "blockchain", [chain.Block()]),
             patch.object(chain, "mempool", pending),
             patch.object(db, "read_code", codes.get),
             patch.object(db, "read_nonce", lambda key: nonces.get(key, 0)),
@@ -62,7 +62,7 @@ class WalletIntegration(unittest.IsolatedAsyncioTestCase):
             patch("p2p.broadcast_transaction"),
             patch.object(rpc, "RATE_LIMITER", rpc.RateLimiter()),
         ):
-            with patch.object(chain, "AA_ACTIVATION_HEIGHT", None), self.assertRaises(ValueError):
+            with patch.object(chain, "blockchain", []), self.assertRaises(ValueError):
                 cli.create()
             address = cli.create()
             self.assertEqual(local.addresses(), [address])
